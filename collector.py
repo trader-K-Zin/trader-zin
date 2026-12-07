@@ -99,7 +99,6 @@ def get_ticker_sector_map(universe_codes):
                 up_no = href.split("no=")[-1].split("&")[0].strip()
                 upjong_list.append((sec_name, up_no))
 
-        # 중복 제거 후 주요 업종 순회하며 티커별 업종명 매핑
         seen_no = set()
         for sec_name, up_no in upjong_list:
             if up_no in seen_no:
@@ -145,11 +144,9 @@ def build_daily_sector_stats(days_to_scan, chart_cache, sector_map, top30_by_day
         avg_sec_map = {sec: round(sum(vals) / len(vals), 2) for sec, vals in sec_flucs.items() if len(vals) >= 2}
         sector_fluc_by_day[d_str] = avg_sec_map
 
-        # 당일 평균 등락률 상위 5개 강세 섹터 추출 (+1.5% 이상)
         sorted_secs = sorted(avg_sec_map.items(), key=lambda x: x[1], reverse=True)
         top_fluc_secs = set([sec for sec, avg_f in sorted_secs[:5] if avg_f >= 1.5])
 
-        # 당일 거래대금 상위 30위 내 양봉 종목 중 동일 섹터 2종목 이상 포착된 주도 섹터 추출
         lead_counts = {}
         for _, code in top30_by_day.get(d_str, []):
             sec = sector_map.get(code, "")
@@ -159,7 +156,6 @@ def build_daily_sector_stats(days_to_scan, chart_cache, sector_map, top30_by_day
 
         multi_lead_secs = set([sec for sec, cnt in lead_counts.items() if cnt >= 2 and avg_sec_map.get(sec, 0.0) >= 0.5])
 
-        # 두 기준 중 하나라도 만족하면 당일 강세(주도) 섹터로 인정
         hot_sectors_by_day[d_str] = top_fluc_secs.union(multi_lead_secs)
 
     return hot_sectors_by_day, sector_fluc_by_day, sector_lead_cnt_by_day
@@ -263,7 +259,7 @@ def get_kospi_market_investor(max_pages=28):
     return mkt_map
 
 def evaluate_signals(code, target_day, d_m1, d_m2, chart_cache, inv_cache, pop_set, sector_map, hot_sectors_by_day):
-    """특정 기준일(D0)의 13대 시그널(S1~S12 + S13_당일강세섹터) 및 태그 산출"""
+    """특정 기준일(D0)의 14대 시그널(S1~S13 + S14_상한가마감) 및 태그 산출"""
     df_c = chart_cache[code]
     df_until = df_c[df_c["Date"] <= target_day]
     cur = df_until.iloc[-1]
@@ -299,6 +295,8 @@ def evaluate_signals(code, target_day, d_m1, d_m2, chart_cache, inv_cache, pop_s
     s11_trend = 1 if (ma5 > ma20 > ma60) else 0
     s12_scombo = 1 if (s8_twin == 1 and (s6_high == 1 or s10_candle == 1)) else 0
     s13_hot_sec = 1 if (sec_name != "기타" and sec_name in hot_secs_today) else 0
+    # 상한가 마감 판별: 등락률 29.5% 이상 또는 29.0% 이상이면서 종가가 고가 거의 일치
+    s14_limit_up = 1 if (fluc0 >= 29.5 or (fluc0 >= 29.0 and h0 > 0 and c0 >= h0 * 0.995)) else 0
 
     sig_dict = {
         "S1_인기검색TOP10": s1_pop,
@@ -313,11 +311,14 @@ def evaluate_signals(code, target_day, d_m1, d_m2, chart_cache, inv_cache, pop_s
         "S10_꽉찬양봉마감": s10_candle,
         "S11_이평선정배열": s11_trend,
         "S12_S급복합시그널": s12_scombo,
-        "S13_당일강세섹터": s13_hot_sec
+        "S13_당일강세섹터": s13_hot_sec,
+        "S14_상한가마감": s14_limit_up,
     }
     sig_count = sum(sig_dict.values())
 
     traits = []
+    if s14_limit_up:
+        traits.append("🔒상한가마감(D1가중)")
     if s13_hot_sec:
         traits.append(f"🚀강세섹터({sec_name})")
     if s1_pop:
@@ -623,14 +624,13 @@ def main():
         try:
             db_df = pd.read_csv(DB_FILE, dtype={"Ticker": str, "Base_Date": str})
             has_april = any(str(d).startswith("202604") for d in db_df["Base_Date"].dropna().unique())
-            # [핵심] 대금 상위 30위 + S13_당일강세섹터 정식 탑재 버전(Logic_V4)이 아니면 깔끔하게 초기화 후 재구축
             if (
                 "Bet3_Win_3Pct" not in db_df.columns
-                or "Logic_V4" not in db_df.columns
-                or "S13_당일강세섹터" not in db_df.columns
+                or "Logic_V5" not in db_df.columns
+                or "S14_상한가마감" not in db_df.columns
                 or not has_april
             ):
-                print(f"거래대금 상위 {TOP_N_VOL}위 + S13_당일강세섹터(Logic_V4) 적용을 위해 전체 기간 통합 DB 역추적을 다시 시작합니다.")
+                print(f"거래대금 상위 {TOP_N_VOL}위 + S14_상한가마감(Logic_V5) 적용을 위해 전체 기간 통합 DB 역추적을 다시 시작합니다.")
                 db_df = pd.DataFrame()
                 existing_dates = set()
             else:
@@ -695,7 +695,6 @@ def main():
         top_vol_top10_by_day[d_str] = set([x[0] for x in all_vol_pool[:10]])
         tracked_tickers.update([code for _, code in selected_bullish_in_top30])
 
-    # 일자별 강세 섹터(S13) 및 섹터별 평균 등락률 역산
     hot_sectors_by_day, sector_fluc_by_day, sector_lead_cnt_by_day = build_daily_sector_stats(
         days_to_scan, chart_cache, sector_map, top30_by_day
     )
@@ -780,7 +779,7 @@ def main():
                     "Bet2_Win_3Pct": bet2_win,
                     "Bet3_Max_Ret": bet3_ret,
                     "Bet3_Win_3Pct": bet3_win,
-                    "Logic_V4": 1,
+                    "Logic_V5": 1,
                 }
                 rec.update(sig_dict)
                 new_records.append(rec)
@@ -793,7 +792,7 @@ def main():
         print("DB에 데이터가 없습니다.")
         return
 
-    for drop_col in ["Regime", "Logic_V2", "Logic_V3"]:
+    for drop_col in ["Regime", "Logic_V2", "Logic_V3", "Logic_V4"]:
         if drop_col in db_df.columns:
             db_df.drop(columns=[drop_col], inplace=True)
 
@@ -816,7 +815,7 @@ def main():
 
     db_df.sort_values(by=["Base_Date", "Rank"], ascending=[True, True], inplace=True)
     db_df.to_csv(DB_FILE, index=False, encoding="utf-8-sig")
-    print(f"영구 DB(총 {len(db_df)}건, 대금 상위 {TOP_N_VOL}위 & 13대 시그널 기준) 업데이트 완료!")
+    print(f"영구 DB(총 {len(db_df)}건, 대금 상위 {TOP_N_VOL}위 & 14대 시그널 기준) 업데이트 완료!")
 
     total_cnt = len(db_df)
     unique_dates = sorted(db_df["Base_Date"].unique())
@@ -853,7 +852,7 @@ def main():
         "# 🎯 트레이더 진 주도주 릴레이 종가베팅(1·2·3차) & 코스피 인버스 영구 누적 리포트",
         f"- **최종 업데이트:** {now.strftime('%Y-%m-%d %H:%M')} (KST)",
         f"- **누적 검증 기간:** `{min_dt}` ~ `{max_dt}` (총 **{total_days}거래일** / 전체 표본 **{total_cnt:,}개** / TOP 5 표본 **{top5_cnt:,}개**)",
-        f"- **선정 기준:** 당일 **거래대금 상위 {TOP_N_VOL}위 선(先)확정** 후 ➔ 그중 **+1% 이상 양봉 마감 종목**만 엄선 vs **깃허브 픽 TOP 5 (13대 시그널)**\n",
+        f"- **선정 기준:** 당일 **거래대금 상위 {TOP_N_VOL}위 선(先)확정** 후 ➔ 그중 **+1% 이상 양봉 마감 종목**만 엄선 vs **깃허브 픽 TOP 5 (14대 시그널, 상한가 D+1 가중)**\n",
         f"## 🏆 0-1. [전체 모수(대금 {TOP_N_VOL}위 내 양봉) vs 깃허브 추천 픽(TOP 5)] 실전 승률 비교",
         "| 구분 | 1차 종베(D0➔D1) 승률 | 1차 평균최고 | **2차 종베(D1➔D2) 승률** | 2차 평균최고 | 3차 종베(D2➔D3) 승률 | 3차 평균최고 |",
         "| :--- | :---: | :---: | :---: | :---: | :---: | :---: |",
@@ -890,13 +889,12 @@ def main():
         tw1, _, tw2, _, tw3, _ = calc_metrics(sub_ym_t5)
         lines.append(f"| **{ym}** | {len(sub_ym)}건 / {len(sub_ym_t5)}건 | {aw1}% | {aw2}% | **{tw1}%** | **{tw2}%** | **{tw3}%** |")
 
-    # TOP 5 전용 13대 시그널 항목별 (전체 누적 vs 3개월 vs 1개월) 승률 및 시황 분석
     top5_3m = top5_df[top5_df["Base_Date"].isin(dates_3m)]
     top5_1m = top5_df[top5_df["Base_Date"].isin(dates_1m)]
 
     lines.extend([
         "\n---",
-        f"## 🔍 1-1. [깃허브 추천 TOP 5 전용] 13대 시그널 항목별 (전체 누적 vs {note_3m} vs {note_1m}) 승률 비교",
+        f"## 🔍 1-1. [깃허브 추천 TOP 5 전용] 14대 시그널 항목별 (전체 누적 vs {note_3m} vs {note_1m}) 승률 비교",
         "| 순위 | TOP 5 내 시그널 항목 | 누적/3M/1M 표본 | **1차 종베 (누적 / 3개월 / 1개월)** | 🔥 **2차 종베 (누적 / 3개월 / 1개월)** | **1개월 트렌드(1차/2차)** |",
         "| :---: | :--- | :---: | :---: | :---: | :---: |"
     ])
@@ -953,7 +951,6 @@ def main():
     hot_2nd_str = ", ".join([f"**{x['name']}**(1개월 {x['w2_1m']}%, 누적대비 {x['diff_w2']:+.1f}%p)" for x in hot_2nd])
     cool_str = ", ".join([f"**{x['name']}**(1차 {x['w1_1m']}% / 2차 {x['w2_1m']}%)" for x in cool_sigs])
 
-    # 당일 거래대금 30위 내 주도 섹터 요약
     today_lead_cnts = sector_lead_cnt_by_day.get(day_0_latest, {})
     today_sec_flucs = sector_fluc_by_day.get(day_0_latest, {})
     top_today_secs = sorted(today_lead_cnts.items(), key=lambda x: (x[1], today_sec_flucs.get(x[0], 0.0)), reverse=True)[:4]
@@ -990,7 +987,7 @@ def main():
 
     lines.extend([
         "\n---",
-        f"## 📊 1-3. [전체 모수(대금 {TOP_N_VOL}위 내 양봉)] 13대 시그널 옵션별 1·2·3차 누적 승률 랭킹",
+        f"## 📊 1-3. [전체 모수(대금 {TOP_N_VOL}위 내 양봉)] 14대 시그널 옵션별 1·2·3차 누적 승률 랭킹",
         "| 순위 | D0 발생 옵션 (시그널) | 누적 표본 | **1차 종베 승률(D0➔D1)** | 1차 최고 | **2차 종베 승률(D1➔D2)** | 2차 최고 | **3차 종베 승률(D2➔D3)** | 3차 최고 |",
         "| :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |"
     ])
@@ -1030,9 +1027,9 @@ def main():
             f"{sec_txt} | {r['Rank']}위 | {r['Sig_Count']}개 | {m1} | {m2} | {m3} |"
         )
 
-    lines.append(f"\n---\n## 🚀 3. 다음 거래일 오전(10시 전) +3% 매도 목표 — 금일({day_0_latest}) 실전 TOP 5 추천 리스트 (대금 {TOP_N_VOL}위 & 강세섹터 반영)\n")
+    lines.append(f"\n---\n## 🚀 3. 다음 거래일 오전(10시 전) +3% 매도 목표 — 금일({day_0_latest}) 실전 TOP 5 추천 리스트 (대금 {TOP_N_VOL}위 & 상한가 D+1 가중 반영)\n")
 
-    def build_candidate_table(target_d0, d_m1, d_m2):
+    def build_candidate_table(target_d0, d_m1, d_m2, apply_d1_limit_weight=False):
         rows = []
         pop_set = top_vol_top10_by_day.get(target_d0, set())
         if target_d0 == day_0_latest:
@@ -1044,7 +1041,7 @@ def main():
         for vol_rank, code in top30_by_day.get(target_d0, []):
             if code not in chart_cache:
                 continue
-            c0, fluc0, _, sig_cnt, traits_str = evaluate_signals(
+            c0, fluc0, sig_dict, sig_cnt, traits_str = evaluate_signals(
                 code, target_d0, d_m1, d_m2, chart_cache, inv_cache, pop_set, sector_map, hot_sectors_by_day
             )
             today_sub = chart_cache[code][chart_cache[code]["Date"] == day_0_latest]
@@ -1058,6 +1055,10 @@ def main():
             else:
                 sec_display = "기타"
 
+            is_limit_up = sig_dict.get("S14_상한가마감", 0) == 1
+            # 1차 종베(D0->D1) 추천 시 상한가 마감 종목에 가중 점수 부여
+            sort_score = sig_cnt + (1.5 if (apply_d1_limit_weight and is_limit_up) else 0.0)
+
             rows.append({
                 "Rank": vol_rank,
                 "Ticker": code,
@@ -1066,17 +1067,18 @@ def main():
                 "Base_Fluc": round(fluc0, 2),
                 "Today_Fluc": round(today_fluc, 2),
                 "Sig_Count": sig_cnt,
+                "Sort_Score": sort_score,
                 "Traits": traits_str
             })
         df_cand = pd.DataFrame(rows)
         if not df_cand.empty:
-            df_cand.sort_values(by=["Sig_Count", "Base_Fluc", "Rank"], ascending=[False, False, True], inplace=True)
+            df_cand.sort_values(by=["Sort_Score", "Base_Fluc", "Rank"], ascending=[False, False, True], inplace=True)
             df_cand["Pick_Rank"] = range(1, len(df_cand) + 1)
         return df_cand
 
-    df_b1 = build_candidate_table(day_0_latest, day_m1_latest, day_m2_latest)
+    df_b1 = build_candidate_table(day_0_latest, day_m1_latest, day_m2_latest, apply_d1_limit_weight=True)
     if not df_b1.empty:
-        lines.append(f"### 🎯 [1차 종가베팅 TOP 5] 당일({day_0_latest}) 신규 주도주 (오늘 종가 매수 ➔ 내일 10시 전 매도)")
+        lines.append(f"### 🎯 [1차 종가베팅 TOP 5] 당일({day_0_latest}) 신규 주도주 (오늘 종가 매수 ➔ 내일 10시 전 매도 / 상한가 D+1 가중)")
         lines.append("| 픽 순위 | 대금순위 | 종목명 (티커) | 소속 섹터(당일평균) | 당일 등락률 | 보유 옵션 수 | 포착된 핵심 옵션 상세 |")
         lines.append("| :---: | :---: | :--- | :---: | :---: | :---: | :--- |")
         for _, r in df_b1.head(5).iterrows():
@@ -1085,7 +1087,7 @@ def main():
                 f"{r['Sector_Info']} | +{r['Base_Fluc']}% | **{r['Sig_Count']}개** | {r['Traits']} |"
             )
 
-    df_b2 = build_candidate_table(day_m1_latest, day_m2_latest, d_m3_latest)
+    df_b2 = build_candidate_table(day_m1_latest, day_m2_latest, d_m3_latest, apply_d1_limit_weight=False)
     if not df_b2.empty:
         lines.append(f"\n### 🔄 [2차 종가베팅 TOP 5] 전일({day_m1_latest}) 주도주의 D+1일 차 (오늘 종가 재진입 ➔ 내일 10시 전 매도)")
         lines.append("| 픽 순위 | 전일대금순위 | 종목명 (티커) | 소속 섹터(D0평균) | 전일(D0) 등락 | **금일(D+1) 등락** | D0 옵션 수 | D0 핵심 옵션 |")
@@ -1097,7 +1099,7 @@ def main():
                 f"{r['Sector_Info']} | +{r['Base_Fluc']}% | **{t_fl}** | **{r['Sig_Count']}개** | {r['Traits']} |"
             )
 
-    df_b3 = build_candidate_table(day_m2_latest, d_m3_latest, d_m4_latest)
+    df_b3 = build_candidate_table(day_m2_latest, d_m3_latest, d_m4_latest, apply_d1_limit_weight=False)
     if not df_b3.empty:
         lines.append(f"\n### ⚡ [3차 종가베팅 TOP 5] 2일 전({day_m2_latest}) 주도주의 D+2일 차 (오늘 종가 재진입 ➔ 내일 10시 전 매도)")
         lines.append("| 픽 순위 | D0대금순위 | 종목명 (티커) | 소속 섹터(D0평균) | 2일전(D0) 등락 | **금일(D+2) 등락** | D0 옵션 수 | D0 핵심 옵션 |")
@@ -1115,7 +1117,7 @@ def main():
 
     with open(REPORT_FILE, "w", encoding="utf-8") as f:
         f.write("\n".join(lines))
-    print("미래 확장형 롤링 윈도우 & TOP 5(대금 30위 + S13_당일강세섹터) + 코스피 인버스 통합 리포트 생성 완료!")
+    print("미래 확장형 롤링 윈도우 & TOP 5(대금 30위 + S14_상한가마감 D+1 가중) + 코스피 인버스 통합 리포트 생성 완료!")
 
 if __name__ == "__main__":
     main()
