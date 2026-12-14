@@ -2,6 +2,7 @@ import os
 import re
 import csv
 import datetime
+import email.utils
 import urllib.parse
 import xml.etree.ElementTree as ET
 import requests
@@ -56,15 +57,16 @@ def parse_futures_metrics(text: str):
     )
     if m1:
         raw_diff, raw_pct, dir_word, raw_close = m1.groups()
-        sign = infer_sign(dir_word or clean[max(0, m1.start() - 15):m1.end() + 25], raw_pct[0] if raw_pct[0] in "+-" else "")
-        diff_num = raw_diff.lstrip("+-")
-        pct_num = raw_pct.lstrip("+-")
-        diff_val = f"{sign}{diff_num}"
-        pct_val = f"{sign}{pct_num}%"
+        sign = infer_sign(
+            dir_word or clean[max(0, m1.start() - 15):m1.end() + 25],
+            raw_pct[0] if raw_pct[0] in "+-" else "",
+        )
+        diff_val = f"{sign}{raw_diff.lstrip('+-')}"
+        pct_val = f"{sign}{raw_pct.lstrip('+-')}%"
         if raw_close and 200 <= float(raw_close) <= 2500:
             close_val = raw_close
 
-    # 패턴 2: "2.05% 하락한 987.60에 마감" / "4.32% 급락"
+    # 패턴 2: "야간선물 ... 2.05% 하락" / "코스피 야간선물 1.2% 상승"
     if pct_val == "-":
         m2 = re.search(
             r"야간선물[^.\n]{0,45}?([+-]?\d{1,2}(?:\.\d{1,2})?)%\s*([가-힣]{1,6})?",
@@ -85,7 +87,7 @@ def parse_futures_metrics(text: str):
         if m3 and 200 <= float(m3.group(1)) <= 2500:
             close_val = m3.group(1)
 
-    # 패턴 4: 등락폭 보조 추출 ("50.10포인트 상승한 855.10")
+    # 패턴 4: 등락폭 보조 추출 ("50.10포인트 상승")
     if diff_val == "-":
         m4 = re.search(
             r"([+-]?\d{1,3}\.\d{1,2})\s*(?:포인트|p|P)\s*([가-힣]{1,6})",
@@ -99,47 +101,22 @@ def parse_futures_metrics(text: str):
     return close_val, diff_val, pct_val
 
 
-def fetch_article_text(url: str) -> str:
-    try:
-        r = requests.get(url, headers=HEADERS, timeout=10)
-        r.encoding = r.apparent_encoding or "utf-8"
-        soup = BeautifulSoup(r.text, "html.parser")
-        for tag in soup(["script", "style", "nav", "header", "footer"]):
-            tag.decompose()
-        return soup.get_text(" ", strip=True)[:6000]
-    except Exception:
-        return ""
+def search_google_news_rss(now_kst: datetime.datetime):
+    """구글 뉴스 RSS에서 최신 기간 내 야간선물 기사만 수집 후 최신순 정렬"""
+    # 월요일(weekday==0)은 금요일 밤(토요일 06시 마감)까지 포함해 60시간, 평일은 18시간 이내만 허용
+    is_monday = now_kst.weekday() == 0
+    when_param = "when:3d" if is_monday else "when:1d"
+    max_age_hours = 60 if is_monday else 18
 
+    queries = [
+        f'"코스피200 야간선물" {when_param}',
+        f'"코스피 야간선물" {when_param}',
+        f'야간선물 코스피 마감 {when_param}',
+    ]
 
-def search_naver_news():
-    """네이버 뉴스 최신순 검색으로 야간선물 마감 속보 수집"""
     candidates = []
-    queries = ['"코스피200 야간선물" 마감', '"코스피 야간선물" 마감']
-    for q in queries:
-        url = (
-            "https://search.naver.com/search.naver?where=news&sort=1&query="
-            + urllib.parse.quote(q)
-        )
-        try:
-            res = requests.get(url, headers=HEADERS, timeout=15)
-            soup = BeautifulSoup(res.text, "html.parser")
-            for a in soup.select("a.news_tit, a[data-heatmap-target='.tit']"):
-                title = a.get_text(" ", strip=True)
-                href = a.get("href", "")
-                if not title or "야간선물" not in title and "선물" not in title:
-                    continue
-                parent = a.find_parent("li") or a.find_parent("div")
-                snippet = parent.get_text(" ", strip=True) if parent else title
-                candidates.append({"title": title, "snippet": snippet, "url": href, "source": "네이버뉴스"})
-        except Exception as e:
-            print(f"[경고] 네이버 뉴스 검색 실패 ({q}): {e}")
-    return candidates
+    seen_titles = set()
 
-
-def search_google_news_rss():
-    """구글 뉴스 RSS 백업 검색"""
-    candidates = []
-    queries = ['"코스피200 야간선물"', '"코스피 야간선물" 마감']
     for q in queries:
         rss_url = (
             "https://news.google.com/rss/search?q="
@@ -149,66 +126,70 @@ def search_google_news_rss():
         try:
             res = requests.get(rss_url, headers=HEADERS, timeout=15)
             root = ET.fromstring(res.content)
-            for item in root.findall(".//item")[:8]:
+            for item in root.findall(".//item"):
                 title = (item.findtext("title") or "").strip()
+                pub_raw = (item.findtext("pubDate") or "").strip()
+                if not title or title in seen_titles or not pub_raw:
+                    continue
+                if "야간선물" not in title and "코스피" not in title:
+                    continue
+
+                try:
+                    pub_dt = email.utils.parsedate_to_datetime(pub_raw).astimezone(KST)
+                except Exception:
+                    continue
+
+                age_hours = (now_kst - pub_dt).total_seconds() / 3600.0
+                if age_hours < -1 or age_hours > max_age_hours:
+                    continue
+
+                seen_titles.add(title)
                 desc = BeautifulSoup(item.findtext("description") or "", "html.parser").get_text(" ", strip=True)
                 link = (item.findtext("link") or "").strip()
-                pub = (item.findtext("pubDate") or "").strip()
                 candidates.append({
                     "title": title,
                     "snippet": f"{title} {desc}",
                     "url": link,
-                    "pub_date": pub,
+                    "pub_dt": pub_dt,
+                    "pub_str": pub_dt.strftime("%Y-%m-%d %H:%M KST"),
                     "source": "구글뉴스RSS",
                 })
         except Exception as e:
             print(f"[경고] 구글 뉴스 RSS 실패 ({q}): {e}")
+
+    # 반드시 최신 발행 시각순으로 정렬
+    candidates.sort(key=lambda x: x["pub_dt"], reverse=True)
     return candidates
 
 
 def fetch_night_futures():
     now_kst = datetime.datetime.now(KST)
-    candidates = search_naver_news() + search_google_news_rss()
+    candidates = search_google_news_rss(now_kst)
 
-    seen_titles = set()
     for item in candidates:
-        title = item["title"]
-        if title in seen_titles:
-            continue
-        seen_titles.add(title)
-
-        # 1차: 제목 + 스니펫 파싱
         close_val, diff_val, pct_val = parse_futures_metrics(item["snippet"])
-
-        # 2차: 수치가 부족하고 직접 기사 URL이면 원문 본문 파싱
-        if (close_val == "-" or pct_val == "-") and item["url"].startswith("http") and "news.google.com" not in item["url"]:
-            body = fetch_article_text(item["url"])
-            if body:
-                c2, d2, p2 = parse_futures_metrics(f"{title} {body}")
-                close_val = close_val if close_val != "-" else c2
-                diff_val = diff_val if diff_val != "-" else d2
-                pct_val = pct_val if pct_val != "-" else p2
-
         if pct_val != "-" or close_val != "-":
             return {
                 "Date": now_kst.strftime("%Y-%m-%d"),
                 "Close": close_val,
                 "Diff": diff_val,
                 "Pct": pct_val,
+                "Article_Date": item["pub_str"],
                 "Source": item["source"],
-                "Article_Title": title.replace("|", " "),
+                "Article_Title": item["title"].replace("|", " "),
                 "Article_URL": item["url"],
                 "Fetched_At_KST": now_kst.strftime("%Y-%m-%d %H:%M:%S"),
             }
 
-    # 보합장 또는 휴장일로 속보 기사가 없을 때도 워크플로우를 정상 기록
+    # 최근 18시간(월요일 60시간) 이내 마감 속보가 없으면 옛날 기사를 쓰지 않고 투명하게 표시
     return {
         "Date": now_kst.strftime("%Y-%m-%d"),
         "Close": "-",
         "Diff": "-",
         "Pct": "속보 미발행 (보합/휴장)",
-        "Source": "뉴스 미탐지",
-        "Article_Title": "당일 야간선물 마감 속보 없음 (장전 웹검색 보조 확인 필요)",
+        "Article_Date": "-",
+        "Source": "최신 속보 없음",
+        "Article_Title": "최근 마감 속보 기사 없음 (장전 웹검색 보조 확인 필요)",
         "Article_URL": "-",
         "Fetched_At_KST": now_kst.strftime("%Y-%m-%d %H:%M:%S"),
     }
@@ -217,7 +198,7 @@ def fetch_night_futures():
 def save_csv(record):
     fieldnames = [
         "Date", "Close", "Diff", "Pct",
-        "Source", "Article_Title", "Article_URL", "Fetched_At_KST",
+        "Article_Date", "Source", "Article_Title", "Article_URL", "Fetched_At_KST",
     ]
     rows = []
     if os.path.exists(CSV_FILE):
@@ -240,7 +221,7 @@ def build_md_block(record):
         f"{START_MARKER}\n"
         f"## 🌙 최신 코스피200 야간선물 마감 현황 ({record['Date']} KST 기준)\n"
         f"- **마감가**: `{record['Close']}` | **전일 주간종가 대비**: `{record['Diff']} ({record['Pct']})`\n"
-        f"- **참고 기사**: {record['Article_Title']}\n"
+        f"- **참고 기사**: {record['Article_Title']} (`{record['Article_Date']}`)\n"
         f"- **수집 출처**: {record['Source']} | **수집 시각**: `{record['Fetched_At_KST']} KST`\n"
         f"{END_MARKER}"
     )
