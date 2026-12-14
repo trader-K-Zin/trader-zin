@@ -28,7 +28,6 @@ def fetch_night_futures():
         page = context.new_page()
         page.goto(URL, wait_until="domcontentloaded", timeout=45000)
 
-        # 숫자(예: 789.05 (+15.45, +2.00%))가 JS로 채워질 때까지 최대 20초 대기
         try:
             page.wait_for_function(
                 """() => {
@@ -43,7 +42,6 @@ def fetch_night_futures():
         body_text = page.inner_text("body")
         browser.close()
 
-    # 1) 현재가/마감가 및 등락폭·등락률 파싱: 예) 789.05 (+15.45, +2.00%)
     main_match = re.search(
         r"(\d{2,4}\.\d{2})\s*\(([+-]?\d+\.\d{2}),\s*([+-]?\d+\.\d{2}%)\)",
         body_text,
@@ -60,7 +58,6 @@ def fetch_night_futures():
         m = re.search(rf"{re.escape(label)}[\s\t\n]+{pattern}", body_text)
         return m.group(1) if m else "-"
 
-    # 2) 표 항목 파싱 (시가/고가/저가, 주간종가/실현변동성/갱신시간)
     row1 = re.search(
         r"시가\s+고가\s+저가\s+(\d{2,4}\.\d{2})\s+(\d{2,4}\.\d{2})\s+(\d{2,4}\.\d{2})",
         body_text,
@@ -136,11 +133,9 @@ def build_md_block(record):
 def save_markdown_and_inject_report(record):
     block = build_md_block(record)
 
-    # 1) 독립 파일 NIGHT_FUTURES.md 저장
     with open(MD_FILE, "w", encoding="utf-8") as f:
         f.write(block + "\n")
 
-    # 2) 기존 WIN_RATE_REPORT.md 상단에 자동 삽입/갱신 (기존 Apps Script 동기화 그대로 활용)
     if os.path.exists(REPORT_FILE):
         with open(REPORT_FILE, "r", encoding="utf-8") as f:
             content = f.read()
