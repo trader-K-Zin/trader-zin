@@ -21,10 +21,11 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Playwright 및 Chromium 설치
+      - name: SeleniumBase 및 가상 디스플레이 설치
         run: |
-          pip install playwright
-          playwright install chromium
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb python3-tk python3-dev
+          pip install seleniumbase pyautogui
 
       - name: 야간선물 마감 데이터 수집
         run: python night_futures.py
