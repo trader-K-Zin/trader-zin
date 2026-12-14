@@ -2,7 +2,7 @@ import os
 import re
 import csv
 import datetime
-from playwright.sync_api import sync_playwright
+from seleniumbase import SB
 
 URL = "https://esignal.co.kr/kospi200-futures-night/"
 CSV_FILE = "night_futures_db.csv"
@@ -12,40 +12,40 @@ REPORT_FILE = "WIN_RATE_REPORT.md"
 START_MARKER = "<!-- NIGHT_FUTURES_START -->"
 END_MARKER = "<!-- NIGHT_FUTURES_END -->"
 
+MAIN_PATTERN = re.compile(
+    r"(\d{2,4}\.\d{2})\s*\(([+-]?\d+\.\d{2}),\s*([+-]?\d+\.\d{2}%)\)"
+)
+
 
 def fetch_night_futures():
-    """esignal.co.kr 야간선물 페이지에서 JS 렌더링 완료 후 마감 수치 추출"""
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=True)
-        context = browser.new_context(
-            user_agent=(
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/124.0.0.0 Safari/537.36"
-            ),
-            locale="ko-KR",
-        )
-        page = context.new_page()
-        page.goto(URL, wait_until="domcontentloaded", timeout=45000)
+    """SeleniumBase UC 모드로 Cloudflare 통과 후 esignal.co.kr 야간선물 마감 수치 추출"""
+    body_text = ""
+    with SB(uc=True, xvfb=True, locale_code="ko-KR") as sb:
+        sb.uc_open_with_reconnect(URL, reconnect_time=6)
 
-        try:
-            page.wait_for_function(
-                """() => {
-                    const text = document.body ? document.body.innerText : '';
-                    return /\\d{2,4}\\.\\d{2}\\s*\\([+-]?\\d+\\.\\d{2},\\s*[+-]?\\d+\\.\\d{2}%\\)/.test(text);
-                }""",
-                timeout=20000,
-            )
-        except Exception:
-            page.wait_for_timeout(5000)
+        # Cloudflare 보안 확인 화면이 뜨면 최대 2회 자동 클릭 시도
+        for _ in range(2):
+            body_text = sb.get_text("body")
+            if MAIN_PATTERN.search(body_text):
+                break
+            if any(k in body_text for k in ("보안 확인", "Cloudflare", "Just a moment")):
+                try:
+                    sb.uc_gui_click_captcha()
+                except Exception:
+                    pass
+                sb.sleep(6)
+            else:
+                sb.sleep(3)
 
-        body_text = page.inner_text("body")
-        browser.close()
+        # JS 시세 숫자가 채워질 때까지 최대 20초 추가 대기
+        for _ in range(10):
+            body_text = sb.get_text("body")
+            if MAIN_PATTERN.search(body_text):
+                break
+            sb.sleep(2)
 
-    main_match = re.search(
-        r"(\d{2,4}\.\d{2})\s*\(([+-]?\d+\.\d{2}),\s*([+-]?\d+\.\d{2}%)\)",
-        body_text,
-    )
+    # 1) 현재가/마감가 및 등락폭·등락률 파싱: 예) 789.05 (+15.45, +2.00%)
+    main_match = MAIN_PATTERN.search(body_text)
     if not main_match:
         raise RuntimeError(
             "야간선물 메인 수치를 찾지 못했습니다. 페이지 텍스트 일부:\n"
@@ -58,6 +58,7 @@ def fetch_night_futures():
         m = re.search(rf"{re.escape(label)}[\s\t\n]+{pattern}", body_text)
         return m.group(1) if m else "-"
 
+    # 2) 표 항목 파싱 (시가/고가/저가, 주간종가/실현변동성/갱신시간)
     row1 = re.search(
         r"시가\s+고가\s+저가\s+(\d{2,4}\.\d{2})\s+(\d{2,4}\.\d{2})\s+(\d{2,4}\.\d{2})",
         body_text,
@@ -80,7 +81,7 @@ def fetch_night_futures():
         rv_val = extract_after("실현변동성", r"(\d{1,3}\.\d{2})")
         upd_time = extract_after("갱신시간", r"(\d{2}:\d{2}:\d{2})")
 
-    now_kst = datetime.datetime.utcnow() + datetime.timedelta(hours=9)
+    now_kst = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=9)
     return {
         "Date": now_kst.strftime("%Y-%m-%d"),
         "Close": close_val,
