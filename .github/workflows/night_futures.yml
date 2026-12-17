@@ -2,9 +2,9 @@ name: 코스피200 야간선물 아침 자동 수집
 
 on:
   schedule:
-    # UTC 21:20 (일~금) = 한국시간(KST) 오전 06:20 (월~토)
-    # 앱스크립트 동기화(06:29) 직전에 최신 야간선물 마감 속보 반영
-    - cron: '20 21 * * 0-5'
+    # UTC 21:05 (일~금) = 한국시간(KST) 오전 06:05 (월~토)
+    # 앱스크립트 동기화(06:29) 전에 재시도 여유를 두고 최신 야간선물 마감 속보 반영
+    - cron: '5 21 * * 0-5'
   workflow_dispatch:
 
 permissions:
@@ -15,18 +15,28 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: 저장소 체크아웃
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Python 설정
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.11'
 
       - name: 라이브러리 설치
         run: pip install requests beautifulsoup4
 
-      - name: 야간선물 마감 데이터 수집
-        run: python night_futures.py
+      - name: 야간선물 마감 데이터 수집 (최대 3회 재시도)
+        run: |
+          for i in 1 2 3; do
+            python night_futures.py && exit 0
+            if [ "$i" -lt 3 ]; then
+              wait_sec=$((45 * i))
+              echo "::warning::night_futures.py ${i}회차 실패 → ${wait_sec}초 후 재시도"
+              sleep "$wait_sec"
+            fi
+          done
+          echo "::error::night_futures.py 3회 모두 실패"
+          exit 1
 
       - name: 수집 결과 자동 커밋 및 푸시
         run: |

@@ -11,6 +11,7 @@ DB_FILE = "history_db.csv"
 TOP3_DB_FILE = "top3_history_db.csv"
 INV_DB_FILE = "inverse_db.csv"
 REPORT_FILE = "WIN_RATE_REPORT.md"
+NIGHT_FUTURES_FILE = "NIGHT_FUTURES.md"
 TOP_N_VOL = 30  # 거래대금 상위 40위 -> 30위로 기준 압축
 
 HEADERS = {
@@ -1674,8 +1675,21 @@ def main():
     if inv_report_lines:
         lines.extend(inv_report_lines)
 
+    # 야간선물 블록(NIGHT_FUTURES.md)을 리포트 맨 앞에 보존 (w 모드 덮어쓰기로 사라지지 않도록)
+    night_block = ""
+    if os.path.exists(NIGHT_FUTURES_FILE):
+        try:
+            with open(NIGHT_FUTURES_FILE, "r", encoding="utf-8") as f:
+                night_block = f.read().strip()
+        except Exception as e:
+            print(f"[경고] {NIGHT_FUTURES_FILE} 읽기 실패 → 야간선물 블록 없이 저장: {e}")
+            night_block = ""
+
+    report_body = "\n".join(lines)
     with open(REPORT_FILE, "w", encoding="utf-8") as f:
-        f.write("\n".join(lines))
+        if night_block:
+            f.write(night_block + "\n\n")
+        f.write(report_body)
     print("미래 확장형 롤링 윈도우 & 종합 TOP 3(D0·D1·D2 통합 + 10시전 분봉 정밀채점) & 코스피 인버스 통합 리포트 생성 완료!")
 
 if __name__ == "__main__":

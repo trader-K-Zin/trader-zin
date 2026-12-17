@@ -4,8 +4,8 @@ on:
   schedule:
     # 1차 실행: 한국 시간 월~금 오전 10시 05분 (UTC 01:05) -> 당일 아침 8~10시 +3% 슈팅 채점 및 승률 DB 업데이트
     - cron: '5 1 * * 1-5'
-    # 2차 실행: 한국 시간 월~금 오후 4시 15분 (UTC 07:15) -> 장 마감 수급 확정 및 내일 아침 공략 후보 추출
-    - cron: '15 7 * * 1-5'
+    # 2차 실행: 한국 시간 월~금 오후 3시 45분 (UTC 06:45) -> 장 마감 수급 확정 및 내일 아침 공략 후보 추출
+    - cron: '45 6 * * 1-5'
   workflow_dispatch: # 지금 바로 수동으로 눌러서 즉시 테스트하는 버튼
 
 jobs:
@@ -16,10 +16,10 @@ jobs:
 
     steps:
       - name: 저장소 불러오기
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: 파이썬 설치
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.10'
 
@@ -28,8 +28,18 @@ jobs:
           pip install --upgrade pip
           pip install pykrx pandas requests beautifulsoup4 lxml
 
-      - name: 주도주 역추적 및 승률 계산 실행
-        run: python collector.py
+      - name: 주도주 역추적 및 승률 계산 실행 (최대 3회 재시도)
+        run: |
+          for i in 1 2 3; do
+            python collector.py && exit 0
+            if [ "$i" -lt 3 ]; then
+              wait_sec=$((45 * i))
+              echo "::warning::collector.py ${i}회차 실패 → ${wait_sec}초 후 재시도"
+              sleep "$wait_sec"
+            fi
+          done
+          echo "::error::collector.py 3회 모두 실패"
+          exit 1
 
       - name: 누적 DB(CSV) 및 승률 리포트(MD) 자동 저장
         run: |
