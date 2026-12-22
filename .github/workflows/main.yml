@@ -45,6 +45,6 @@ jobs:
         run: |
           git config --local user.email "action@github.com"
           git config --local user.name "Trader Jin Quant Bot"
-          git add history_db.csv WIN_RATE_REPORT.md
+          git add history_db.csv WIN_RATE_REPORT.md top3_history_db.csv inverse_db.csv
           git diff --quiet && git diff --staged --quiet || git commit -m "Update Win Rate DB & Report"
           git push
