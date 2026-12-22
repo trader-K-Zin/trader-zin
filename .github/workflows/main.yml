@@ -8,6 +8,10 @@ on:
     - cron: '45 6 * * 1-5'
   workflow_dispatch: # 지금 바로 수동으로 눌러서 즉시 테스트하는 버튼
 
+concurrency:
+  group: quant-tracker
+  cancel-in-progress: false
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -47,4 +51,5 @@ jobs:
           git config --local user.name "Trader Jin Quant Bot"
           git add history_db.csv WIN_RATE_REPORT.md top3_history_db.csv inverse_db.csv
           git diff --quiet && git diff --staged --quiet || git commit -m "Update Win Rate DB & Report"
+          git pull --rebase -X theirs origin main || true
           git push
