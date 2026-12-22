@@ -925,8 +925,8 @@ def run_inverse_backtest_and_report():
     """최근 1년 코스피 인버스 종가베팅 역추적 및 DB 영구 누적"""
     print("Step 4: 코스피 지수 및 인버스/나스닥 프록시 최근 1년(260거래일) 데이터 수집 중...")
     df_kospi = get_naver_chart_df("KOSPI", count=260)
-    if not df_kospi.empty and (now.hour * 100 + now.minute) < 1530 and str(df_kospi["Date"].iloc[-1]) == now.strftime("%Y%m%d"):
-        df_kospi = df_kospi.iloc[:-1].copy()  # 장 마감 전이면 오늘 캔들 제외
+    if not df_kospi.empty and now.weekday() < 5 and 800 <= (now.hour * 100 + now.minute) < 1001 and str(df_kospi["Date"].iloc[-1]) == now.strftime("%Y%m%d"):
+        df_kospi = df_kospi.iloc[:-1].copy()  # 10시 전 실행이면 오늘 캔들 제외 (14:47 실행은 장중 미리보기로 유지)
     df_gobbus = get_naver_chart_df("252670", count=260)
     df_nasdaq = get_naver_chart_df("379810", count=260)
 
