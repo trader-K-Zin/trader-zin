@@ -1,4 +1,5 @@
 import os
+import re
 import datetime
 import time
 import requests
@@ -90,53 +91,22 @@ def get_market_alert_watch_codes():
     return alert_codes
 
 def get_morning_10am_high(ticker, target_date):
-    """
-    [신설 - 오전 10시 이전 분봉 정밀 채점기]
-    네이버 금융 당일/직전 거래일 시간별 시세(sise_time.naver)에서
-    target_date(YYYYMMDD)의 09:00~10:00 사이 최고 체결가를 추출.
-    과거 일자이거나 조회 불가 시 None 반환(호출부에서 일봉 고가로 안전 폴백).
-    """
+    """[수정 2026-12-22] sise_time.naver 폐지 -> 네이버 fchart 1분봉(최근 약 6거래일).
+    09:00~10:00 1분봉 종가 중 최고값 (실제 고가보다 0~0.5% 낮을 수 있음 = 보수적 채점).
+    조회 불가 시 None -> 호출부에서 일봉 고가 폴백."""
     try:
         target_str = str(target_date).strip()
         if len(target_str) != 8 or not target_str.isdigit():
             return None
-        thistime = f"{target_str}100000"
-        max_price = 0.0
-        found_any = False
-        for page in range(1, 15):
-            url = f"https://finance.naver.com/item/sise_time.naver?code={ticker}&thistime={thistime}&page={page}"
-            res = requests.get(url, headers=HEADERS, timeout=5)
-            if res.status_code != 200:
-                break
-            html = res.content.decode("euc-kr", "replace")
-            soup = BeautifulSoup(html, "html.parser")
-            rows = soup.select("table.type2 tr")
-            reached_before_0900 = False
-            page_valid = 0
-            for tr in rows:
-                tds = tr.find_all("td")
-                if len(tds) < 2:
-                    continue
-                t_txt = tds[0].text.strip()
-                if ":" not in t_txt:
-                    continue
-                hhmm = t_txt.replace(":", "")
-                if not hhmm.isdigit() or len(hhmm) != 4:
-                    continue
-                hhmm_int = int(hhmm)
-                price = to_float(tds[1].text)
-                if price <= 0:
-                    continue
-                page_valid += 1
-                if 900 <= hhmm_int <= 1000:
-                    found_any = True
-                    if price > max_price:
-                        max_price = price
-                elif hhmm_int < 900:
-                    reached_before_0900 = True
-            if page_valid == 0 or reached_before_0900:
-                break
-        return max_price if (found_any and max_price > 0) else None
+        url = f"https://fchart.stock.naver.com/sise.nhn?symbol={ticker}&timeframe=minute&count=3000&requestType=0"
+        txt = requests.get(url, headers=HEADERS, timeout=8).text
+        best = 0.0
+        for row in re.findall(r'data="([^"]+)"', txt):
+            parts = row.split("|")
+            t = parts[0]
+            if len(t) >= 12 and t[:8] == target_str and 900 <= int(t[8:12]) <= 1000:
+                best = max(best, to_float(parts[4]))
+        return best if best > 0 else None
     except Exception:
         return None
 
@@ -160,44 +130,29 @@ def get_major_universe():
     return tickers
 
 def get_ticker_sector_map(universe_codes):
-    """
-    [신설 - 오류 제로 안전 설계] 네이버 증권 업종 분류를 통해 종목별 소속 섹터(업종명) 매핑
-    - 웹 구조 변경이나 타임아웃이 발생해도 절대 멈추지 않고 안전하게 기본값('일반업종')으로 폴백 처리
-    """
+    """[수정 2026-12-22] 업종 목록 페이지 구조 변경 -> 네이버 모바일 업종 API (79개 업종, 페이지당 100)"""
     sector_map = {}
     try:
-        url = "https://finance.naver.com/sise/sise_group.naver?type=upjong"
-        res = requests.get(url, headers=HEADERS, timeout=8)
-        html = res.content.decode("euc-kr", "replace")
-        soup = BeautifulSoup(html, "html.parser")
-
-        upjong_list = []
-        for a_tag in soup.select("td a[href*='sise_group_detail.naver']"):
-            sec_name = a_tag.text.strip()
-            href = a_tag.get("href", "")
-            if "no=" in href and sec_name:
-                up_no = href.split("no=")[-1].split("&")[0].strip()
-                upjong_list.append((sec_name, up_no))
-
-        seen_no = set()
-        for sec_name, up_no in upjong_list:
-            if up_no in seen_no:
-                continue
-            seen_no.add(up_no)
-            d_url = f"https://finance.naver.com/sise/sise_group_detail.naver?type=upjong&no={up_no}"
-            try:
-                r_det = requests.get(d_url, headers=HEADERS, timeout=5)
-                h_det = r_det.content.decode("euc-kr", "replace")
-                s_det = BeautifulSoup(h_det, "html.parser")
-                for a in s_det.select("div.name_area a[href*='code=']"):
-                    code = a.get("href", "").split("code=")[-1].strip()[:6]
-                    if len(code) == 6 and code in universe_codes and code not in sector_map:
-                        sector_map[code] = sec_name
-            except Exception:
-                continue
+        groups = requests.get("https://m.stock.naver.com/api/stocks/industry?page=1&pageSize=100",
+                              headers=HEADERS, timeout=8).json().get("groups", [])
+        for g in groups:
+            for page in range(1, 6):
+                try:
+                    r = requests.get(f"https://m.stock.naver.com/api/stocks/industry/{g['no']}?page={page}&pageSize=100",
+                                     headers=HEADERS, timeout=8)
+                    stocks = r.json().get("stocks", [])
+                except Exception:
+                    break
+                for st in stocks:
+                    c = str(st.get("itemCode", ""))
+                    if c in universe_codes and c not in sector_map:
+                        sector_map[c] = g.get("name", "기타")
+                if len(stocks) < 100:
+                    break
+                time.sleep(0.1)
     except Exception:
         pass
-
+    print(f"  - 섹터 매핑: {len(sector_map)}/{len(universe_codes)}종목")
     return sector_map
 
 def build_daily_sector_stats(days_to_scan, chart_cache, sector_map, top30_by_day):
@@ -310,32 +265,29 @@ def get_investor_data(ticker, max_pages=8):
                 pass
     return inv_map
 
-def get_kospi_market_investor(max_pages=28):
-    """코스피 시장 전체(현물) 외국인/기관 순매수 추이 로드"""
+def get_kospi_market_investor(max_pages=28, dates=None):
+    """[수정 2026-12-22] investorDealTrendDay 폐지 -> m.stock 지수 수급 API (일자별 조회, 억원 단위)
+    반환: {YYYYMMDD: (기관, 외국인)}"""
     mkt_map = {}
-    today_str = now.strftime("%Y%m%d")
-    for page in range(1, max_pages + 1):
-        url = f"https://finance.naver.com/sise/investorDealTrendDay.naver?bizdate={today_str}&sosok=01&page={page}"
+    if not dates:
+        dates = []
+        d = now
+        for _ in range(max_pages * 14):
+            if d.weekday() < 5:
+                dates.append(d.strftime("%Y%m%d"))
+            d -= datetime.timedelta(days=1)
+    for dt_str in dates:
         try:
-            res = requests.get(url, headers=HEADERS, timeout=6)
-            html = res.content.decode("euc-kr", "replace")
-            soup = BeautifulSoup(html, "html.parser")
-            for tr in soup.select("table.type_1 tr"):
-                tds = tr.find_all("td")
-                if len(tds) >= 4:
-                    dt_raw = tds[0].text.strip().replace(".", "").replace("-", "")
-                    if len(dt_raw) == 6 and dt_raw.isdigit():
-                        dt_str = "20" + dt_raw
-                    elif len(dt_raw) == 8 and dt_raw.isdigit():
-                        dt_str = dt_raw
-                    else:
-                        continue
-                    f_val = to_float(tds[2].text)
-                    o_val = to_float(tds[3].text)
-                    if f_val != 0.0 or o_val != 0.0:
-                        mkt_map[dt_str] = (o_val, f_val)
+            j = requests.get(f"https://m.stock.naver.com/api/index/KOSPI/trend?bizdate={dt_str}",
+                             headers=HEADERS, timeout=6).json()
+            if str(j.get("bizdate")) != dt_str:
+                continue
+            inst = to_float(j.get("institutionalValue", 0))
+            frgn = to_float(j.get("foreignValue", 0))
+            if inst != 0.0 or frgn != 0.0:
+                mkt_map[dt_str] = (inst, frgn)
         except Exception:
-            pass
+            continue
     return mkt_map
 
 def check_overheat_warning_imminent(code, df_until, fluc0, c0, val0, avg_val_20d, alert_watch_codes=None):
@@ -437,7 +389,7 @@ def evaluate_signals(
         "S14_상한가마감": s14_limit_up,
         "R1_과열경고임박": r1_warn,
     }
-    pos_sig_cols = [k for k in sig_dict.keys() if k.startswith("S")]
+    pos_sig_cols = [k for k in sig_dict.keys() if re.match(r"^S\d+_", k)]
     sig_count = sum(sig_dict[k] for k in pos_sig_cols)
 
     traits = []
@@ -565,6 +517,8 @@ def build_and_update_top3_db(
             if t_pos + 1 >= len(all_days):
                 continue
             next_dt = all_days[t_pos + 1]
+            if next_dt == now.strftime("%Y%m%d") and (now.hour * 100 + now.minute) < 1001:
+                continue  # 오늘 10시 전이면 아직 채점하지 않고 '대기' 유지
             df_c = chart_cache[code]
             sub_cur = df_c[df_c["Date"] == t_dt]
             sub_nxt = df_c[df_c["Date"] == next_dt]
@@ -901,8 +855,6 @@ def evaluate_inverse_signals(d0_date, df_kospi, kospi_mkt_inv, kodex200_inv, gob
     is_upper_wick = 1 if (h0 > 0 and ((h0 - c0) / h0 * 100) >= 0.5) else 0
 
     inst_k, for_k = kospi_mkt_inv.get(d0_date, (0.0, 0.0))
-    if inst_k == 0.0 and for_k == 0.0:
-        inst_k, for_k = kodex200_inv.get(d0_date, (0.0, 0.0))
 
     is_twin_sell = 1 if (for_k < 0 and inst_k < 0) else 0
     is_for_only_sell = 1 if (for_k < 0 and inst_k >= 0) else 0
@@ -915,7 +867,7 @@ def evaluate_inverse_signals(d0_date, df_kospi, kospi_mkt_inv, kodex200_inv, gob
     if not nas_sub.empty:
         nas_r = nas_sub.iloc[0]
         nas_fluc = float(nas_r["Fluc"])
-        nas_bear = 1 if (nas_fluc <= -0.2 or nas_r["Close"] < nas_r["Open"]) else 0
+        nas_bear = 1 if nas_fluc <= -0.2 else 0
     else:
         nas_fluc = 0.0
         nas_bear = 0
@@ -950,9 +902,9 @@ def evaluate_inverse_signals(d0_date, df_kospi, kospi_mkt_inv, kodex200_inv, gob
     elif is_inst_only_sell:
         active_tags.append("기관단독매도")
     if is_fut_short_bet:
-        active_tags.append("📉외인선물인버스매집")
+        active_tags.append("📉곱버스ETF외인매수")
     if nas_bear:
-        active_tags.append(f"🇺🇸15:30나스닥약세({nas_fluc:+.1f}%)")
+        active_tags.append(f"🇺🇸나스닥ETF약세({nas_fluc:+.1f}%)")
     if is_overheat:
         active_tags.append("단기과열")
     if is_upper_wick:
@@ -973,13 +925,15 @@ def run_inverse_backtest_and_report():
     """최근 1년 코스피 인버스 종가베팅 역추적 및 DB 영구 누적"""
     print("Step 4: 코스피 지수 및 인버스/나스닥 프록시 최근 1년(260거래일) 데이터 수집 중...")
     df_kospi = get_naver_chart_df("KOSPI", count=260)
+    if not df_kospi.empty and (now.hour * 100 + now.minute) < 1530 and str(df_kospi["Date"].iloc[-1]) == now.strftime("%Y%m%d"):
+        df_kospi = df_kospi.iloc[:-1].copy()  # 장 마감 전이면 오늘 캔들 제외
     df_gobbus = get_naver_chart_df("252670", count=260)
     df_nasdaq = get_naver_chart_df("379810", count=260)
 
     if df_kospi.empty or df_gobbus.empty:
         return []
 
-    kospi_mkt_inv = get_kospi_market_investor(max_pages=28)
+    kospi_mkt_inv = get_kospi_market_investor(dates=[str(x) for x in df_kospi["Date"].tolist()[-260:]])
     kodex200_inv = get_investor_data("069500", max_pages=15)
     gobbus_inv = get_investor_data("252670", max_pages=15)
 
@@ -1058,7 +1012,7 @@ def run_inverse_backtest_and_report():
     if inv_db.empty:
         return []
 
-    inv_sig_cols = [c for c in inv_db.columns if c.startswith("I") and "_" in c]
+    inv_sig_cols = [c for c in inv_db.columns if re.match(r"^I\d+_", c)]
     total_inv_days = len(inv_db)
     base_w05 = round(inv_db["Win_Drop_05Pct"].mean() * 100, 1)
     base_w10 = round(inv_db["Win_Drop_10Pct"].mean() * 100, 1)
@@ -1153,6 +1107,10 @@ def main():
     if df_ref.empty:
         return
     all_days = df_ref["Date"].tolist()
+    _hm = now.hour * 100 + now.minute
+    if now.weekday() < 5 and 800 <= _hm < 1001 and all_days and all_days[-1] == now.strftime("%Y%m%d"):
+        all_days = all_days[:-1]
+        print("  - 장중 10시 전 실행: 오늘을 제외하고 전 거래일 기준으로 계산")
 
     if os.path.exists(DB_FILE):
         try:
@@ -1333,11 +1291,11 @@ def main():
             db_df.drop(columns=[drop_col], inplace=True)
 
     db_df = db_df[db_df["Rank"] <= TOP_N_VOL].copy()
-    if "Sector" not in db_df.columns:
-        db_df["Sector"] = db_df["Ticker"].map(lambda x: sector_map.get(str(x), "기타"))
+    if sector_map:
+        db_df["Sector"] = db_df["Ticker"].astype(str).str.zfill(6).map(lambda x: sector_map.get(x, "기타"))
 
     pos_signal_cols = sorted(
-        [c for c in db_df.columns if c.startswith("S") and "_" in c],
+        [c for c in db_df.columns if re.match(r"^S\d+_", c)],
         key=lambda x: int(x.split("_")[0][1:]) if x.split("_")[0][1:].isdigit() else 99
     )
     risk_signal_cols = sorted([c for c in db_df.columns if c.startswith("R") and "_" in c])
