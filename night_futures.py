@@ -16,7 +16,13 @@ START_MARKER = "<!-- NIGHT_FUTURES_START -->"
 END_MARKER = "<!-- NIGHT_FUTURES_END -->"
 
 FAIL_NETWORK = "수집 실패 · 뉴스 접속 오류"
-FAIL_NO_ARTICLE = "확인 안 됨 · 마감 기사 없음"
+FAIL_NO_ARTICLE = "자동수집 못 함 · 웹검색으로 확인 필요"
+# 리포트를 읽는 제미나이에게 남기는 안내. "웹검색 보조 확인" 문구를 빼면 스스로 찾아보지 않으므로 지우지 말 것
+FAIL_GUIDE = (
+    "장전 웹검색 보조 확인 필요: '코스피200 야간선물' 검색 또는 "
+    "https://esignal.co.kr/kospi200-futures-night/ (추정가) 확인 후 값·출처·시각을 함께 표시. "
+    "보합·휴장이라는 뜻 아님, 못 찾으면 '미확인'으로 표시"
+)
 OLD_FAIL = "속보 미발행 (보합/휴장)"  # 예전 문구 → 저장할 때 새 문구로 바꿈
 
 KST = datetime.timezone(datetime.timedelta(hours=9))
@@ -220,7 +226,7 @@ def fetch_night_futures():
         "Pct": FAIL_NETWORK if all_failed else FAIL_NO_ARTICLE,
         "Article_Date": "-",
         "Source": "뉴스 접속 오류" if all_failed else "마감 기사 못 찾음",
-        "Article_Title": "야간선물 값을 확인하지 못함 (보합·휴장이라는 뜻 아님, HTS에서 직접 확인 필요)",
+        "Article_Title": FAIL_GUIDE,
         "Article_URL": "-",
         "Fetched_At_KST": now_kst.strftime("%Y-%m-%d %H:%M:%S"),
     }
