@@ -15,6 +15,10 @@ REPORT_FILE = "WIN_RATE_REPORT.md"
 START_MARKER = "<!-- NIGHT_FUTURES_START -->"
 END_MARKER = "<!-- NIGHT_FUTURES_END -->"
 
+FAIL_NETWORK = "수집 실패 · 뉴스 접속 오류"
+FAIL_NO_ARTICLE = "확인 안 됨 · 마감 기사 없음"
+OLD_FAIL = "속보 미발행 (보합/휴장)"  # 예전 문구 → 저장할 때 새 문구로 바꿈
+
 KST = datetime.timezone(datetime.timedelta(hours=9))
 HEADERS = {
     "User-Agent": (
@@ -25,8 +29,8 @@ HEADERS = {
     "Accept-Language": "ko-KR,ko;q=0.9",
 }
 
-UP_WORDS = ("상승", "오른", "올라", "급등", "강세", "점프", "반등", "플러스", "웃돌")
-DOWN_WORDS = ("하락", "내린", "내려", "급락", "약세", "밀린", "떨어진", "마이너스", "털썩", "하방")
+UP_WORDS = ("상승", "오른", "올라", "급등", "강세", "점프", "반등", "플러스", "웃돌", "↑", "▲")
+DOWN_WORDS = ("하락", "내린", "내려", "급락", "약세", "밀린", "떨어진", "마이너스", "털썩", "하방", "↓", "▼")
 
 
 def infer_sign(text: str, raw_sign: str = "") -> str:
@@ -57,10 +61,9 @@ def parse_futures_metrics(text: str):
     )
     if m1:
         raw_diff, raw_pct, dir_word, raw_close = m1.groups()
-        sign = infer_sign(
-            dir_word or clean[max(0, m1.start() - 15):m1.end() + 25],
-            raw_pct[0] if raw_pct[0] in "+-" else "",
-        )
+        raw_sign = raw_pct[0] if raw_pct[0] in "+-" else ""
+        # 바로 뒤 단어가 방향을 말해 주지 않으면("에", "로" 등) 앞뒤 문맥으로 판단
+        sign = infer_sign(dir_word or "", raw_sign) or infer_sign(clean[max(0, m1.start() - 15):m1.end() + 25])
         diff_val = f"{sign}{raw_diff.lstrip('+-')}"
         pct_val = f"{sign}{raw_pct.lstrip('+-')}%"
         if raw_close and 200 <= float(raw_close) <= 2500:
@@ -75,7 +78,9 @@ def parse_futures_metrics(text: str):
         if m2:
             raw_pct, dir_word = m2.groups()
             ctx = clean[max(0, m2.start() - 10):m2.end() + 25]
-            sign = infer_sign(dir_word or ctx, raw_pct[0] if raw_pct[0] in "+-" else "")
+            raw_sign = raw_pct[0] if raw_pct[0] in "+-" else ""
+            near = clean[m2.end(1) + 1:m2.end(1) + 3]  # "1.16%↑" 처럼 바로 붙은 화살표 우선
+            sign = infer_sign(near, raw_sign) or infer_sign(dir_word or "") or infer_sign(ctx)
             pct_val = f"{sign}{raw_pct.lstrip('+-')}%"
 
     # 패턴 3: 마감가 보조 추출 ("777.95에 거래를 마감", "855.10으로 거래를 마쳤다")
@@ -116,6 +121,7 @@ def search_google_news_rss(now_kst: datetime.datetime):
 
     candidates = []
     seen_titles = set()
+    failed = 0
 
     for q in queries:
         rss_url = (
@@ -155,18 +161,37 @@ def search_google_news_rss(now_kst: datetime.datetime):
                     "source": "구글뉴스RSS",
                 })
         except Exception as e:
+            failed += 1
             print(f"[경고] 구글 뉴스 RSS 실패 ({q}): {e}")
 
     # 반드시 최신 발행 시각순으로 정렬
     candidates.sort(key=lambda x: x["pub_dt"], reverse=True)
-    return candidates
+    return candidates, failed == len(queries)
+
+
+def load_rows():
+    if not os.path.exists(CSV_FILE):
+        return []
+    with open(CSV_FILE, "r", encoding="utf-8-sig", newline="") as f:
+        return list(csv.DictReader(f))
+
+
+def has_value(row):
+    return row.get("Close", "-") != "-" or "%" in row.get("Pct", "")
 
 
 def fetch_night_futures():
     now_kst = datetime.datetime.now(KST)
-    candidates = search_google_news_rss(now_kst)
+    today = now_kst.strftime("%Y-%m-%d")
+    rows = load_rows()
+    # 같은 기사가 며칠 뒤 새 날짜로 다시 올라오는 경우가 있어, 이전 날짜에 쓴 기사는 제외
+    used = {r.get("Article_Title") for r in rows if r.get("Date") != today and has_value(r)}
+    candidates, all_failed = search_google_news_rss(now_kst)
 
     for item in candidates:
+        if item["title"].replace("|", " ") in used:
+            print(f"[건너뜀] 이전 날짜에 이미 쓴 기사: {item['title']}")
+            continue
         close_val, diff_val, pct_val = parse_futures_metrics(item["snippet"])
         if pct_val != "-" or close_val != "-":
             return {
@@ -181,15 +206,21 @@ def fetch_night_futures():
                 "Fetched_At_KST": now_kst.strftime("%Y-%m-%d %H:%M:%S"),
             }
 
-    # 최근 18시간(월요일 60시간) 이내 마감 속보가 없으면 옛날 기사를 쓰지 않고 투명하게 표시
+    # 오늘 이미 받아 둔 값이 있으면 재실행 실패로 지우지 않는다
+    for r in rows:
+        if r.get("Date") == today and has_value(r):
+            print("[유지] 새 기사 없음 → 오늘 이미 수집한 값 유지")
+            return r
+
+    # 값을 못 구한 것은 '보합/휴장'이 아니라 '모름'이므로 그대로 표시
     return {
-        "Date": now_kst.strftime("%Y-%m-%d"),
+        "Date": today,
         "Close": "-",
         "Diff": "-",
-        "Pct": "속보 미발행 (보합/휴장)",
+        "Pct": FAIL_NETWORK if all_failed else FAIL_NO_ARTICLE,
         "Article_Date": "-",
-        "Source": "최신 속보 없음",
-        "Article_Title": "최근 마감 속보 기사 없음 (장전 웹검색 보조 확인 필요)",
+        "Source": "뉴스 접속 오류" if all_failed else "마감 기사 못 찾음",
+        "Article_Title": "야간선물 값을 확인하지 못함 (보합·휴장이라는 뜻 아님, HTS에서 직접 확인 필요)",
         "Article_URL": "-",
         "Fetched_At_KST": now_kst.strftime("%Y-%m-%d %H:%M:%S"),
     }
@@ -201,12 +232,12 @@ def save_csv(record):
         "Article_Date", "Source", "Article_Title", "Article_URL", "Fetched_At_KST",
     ]
     rows = []
-    if os.path.exists(CSV_FILE):
-        with open(CSV_FILE, "r", encoding="utf-8-sig", newline="") as f:
-            reader = csv.DictReader(f)
-            for r in reader:
-                if r.get("Date") != record["Date"]:
-                    rows.append({k: r.get(k, "-") for k in fieldnames})
+    for r in load_rows():
+        if r.get("Date") != record["Date"]:
+            row = {k: r.get(k, "-") for k in fieldnames}
+            if row["Pct"] == OLD_FAIL:
+                row["Pct"] = FAIL_NO_ARTICLE
+            rows.append(row)
     rows.append(record)
     rows.sort(key=lambda x: x["Date"], reverse=True)
 
