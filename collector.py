@@ -15,6 +15,19 @@ REPORT_FILE = "WIN_RATE_REPORT.md"
 NIGHT_FUTURES_FILE = "NIGHT_FUTURES.md"
 TOP_N_VOL = 30  # 거래대금 상위 40위 -> 30위로 기준 압축
 
+# [2026-12-23] 뉴하트 검색식 조건 가점. 종합 TOP 3 '보정 점수'에만 더한다.
+# 공식 승률(교집합 승률), history_db.csv, 1·2·3차 TOP 5 표에는 쓰지 않는다.
+BONUS = {
+    "신고가": 3.0,        # 종가가 120봉 중 최고 종가
+    "끼도주종베": 3.0,    # 끼도주 상따 조건 + 신고가 + 지수 20일선 위일 때만
+    "2주강세섹터": 3.0,   # 직전 10거래일 중 3일 이상, 주도주 검색식에 같은 섹터 2종목 이상
+    "오늘뭉친섹터": 1.0,  # 그날 주도주 검색식에서 종목 수가 가장 많은 섹터(2종목 이상)
+}
+BONUS_START = "20261223"  # 이 날짜 추천부터 가점 적용 (이전 기록을 새로 채울 때는 가점 없음)
+KKI_TOP_VOL = 35     # 끼도주 검색식 거래대금 순위
+KKI_MIN_FLUC = 7.0   # 끼도주 '등락률 상위 100' 대용 (과거 날짜의 전체 시장 순위는 네이버에 없음)
+MARKET_OF = {}       # 종목코드 -> KOSPI/KOSDAQ
+
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 }
@@ -44,51 +57,30 @@ def to_float(val):
         return 0.0
 
 def get_popular_top10():
-    """네이버 금융 실시간 인기 검색어 TOP 10 티커 추출"""
-    top10 = set()
+    """네이버 인기 검색 TOP 10 티커 ([수정 2026-12-23] lastsearch2 페이지 폐지 -> 모바일 searchTop API)"""
     try:
-        url = "https://finance.naver.com/sise/lastsearch2.naver"
-        res = requests.get(url, headers=HEADERS, timeout=8)
-        html = res.content.decode("euc-kr", "replace")
-        soup = BeautifulSoup(html, "html.parser")
-        for a in soup.select("a.tltle"):
-            href = a.get("href", "")
-            if "code=" in href:
-                code = href.split("code=")[-1].strip()
-                if len(code) == 6:
-                    top10.add(code)
-            if len(top10) >= 10:
-                break
-    except Exception:
-        pass
-    return top10
+        stocks = requests.get("https://m.stock.naver.com/api/stocks/searchTop/all?page=1&pageSize=20",
+                              headers=HEADERS, timeout=8).json().get("stocks", [])
+        codes = [str(x.get("itemCode", "")) for x in stocks if x.get("stockType") == "domestic"]
+        return set([c for c in codes if len(c) == 6][:10])
+    except Exception as e:
+        print(f"[경고] 인기 검색 조회 실패: {e}")
+        return set()
 
-def get_market_alert_watch_codes():
-    """
-    [신설 - 오류 제로 안전 설계] 네이버 금융 시장경보(투자경고·투자주의·단기과열 등) 페이지에서
-    현재 경보/예고 상태에 오른 종목 코드 수집 (20시 확정 공시 전 사전 감시용)
-    """
-    alert_codes = set()
-    candidate_urls = [
-        "https://finance.naver.com/sise/sise_investment_alert.naver",
-        "https://finance.naver.com/sise/investment_warning.naver",
-    ]
-    for url in candidate_urls:
+def get_market_alert_watch_codes(codes):
+    """현재 시장경보 종목 {코드: '투자경고' 등}
+    ([수정 2026-12-23] 시장경보 페이지 폐지 -> 종목 기본정보의 marketAlertType)"""
+    alerts, fail = {}, 0
+    for code in codes:
         try:
-            res = requests.get(url, headers=HEADERS, timeout=6)
-            if res.status_code != 200:
-                continue
-            html = res.content.decode("euc-kr", "replace")
-            soup = BeautifulSoup(html, "html.parser")
-            for a in soup.select("a[href*='code=']"):
-                href = a.get("href", "")
-                if "code=" in href:
-                    code = href.split("code=")[-1].split("&")[0].strip()[:6]
-                    if len(code) == 6 and code.isdigit():
-                        alert_codes.add(code)
+            info = requests.get(f"https://m.stock.naver.com/api/stock/{code}/basic", headers=HEADERS, timeout=6).json()
+            text = (info.get("marketAlertType") or {}).get("text", "")
+            if text:
+                alerts[code] = text
         except Exception:
-            continue
-    return alert_codes
+            fail += 1
+    print(f"  - 시장경보: {len(alerts)}종목 (조회 실패 {fail})")
+    return alerts
 
 def get_morning_10am_high(ticker, target_date):
     """[수정 2026-12-22] sise_time.naver 폐지 -> 네이버 fchart 1분봉(최근 약 6거래일).
@@ -125,6 +117,7 @@ def get_major_universe():
                         name = s.get("stockName")
                         if code and name and is_pure_stock(name):
                             tickers[code] = name
+                            MARKET_OF[code] = market
             except Exception:
                 pass
     return tickers
@@ -225,44 +218,28 @@ def get_naver_chart_df(ticker, count=260):
         return pd.DataFrame()
 
 def get_investor_data(ticker, max_pages=8):
-    """외국인/기관 수급 데이터 로드 (모바일 API 부족 시 웹 테이블 자동 보완)"""
+    """기관/외국인 순매수 수량 {YYYYMMDD: (기관, 외국인)}, 최근 max_pages*20거래일
+    ([수정 2026-12-23] page 값이 무시되고 frgn 페이지도 폐지됨 -> bizdate로 60일씩 과거로 이동)"""
     inv_map = {}
-    for page in range(1, max_pages + 1):
-        url = f"https://m.stock.naver.com/api/stock/{ticker}/trend?page={page}&pageSize=20"
-        try:
-            res = requests.get(url, headers=HEADERS, timeout=6)
-            if res.status_code == 200:
-                data = res.json()
-                items = data if isinstance(data, list) else (data.get("trends") or data.get("item") or [])
-                if isinstance(items, list):
-                    for item in items:
-                        if not isinstance(item, dict):
-                            continue
-                        b_date = str(item.get("bizdate", "")).replace("-", "").replace(".", "").strip()
-                        if len(b_date) == 8 and b_date.isdigit():
-                            f_q = to_float(item.get("foreignerPureBuyQuant", 0))
-                            o_q = to_float(item.get("organPureBuyQuant", 0))
-                            inv_map[b_date] = (o_q, f_q)
-        except Exception:
-            pass
-
-    if len(inv_map) < max_pages * 12:
-        for page in range(1, max_pages + 1):
-            url = f"https://finance.naver.com/item/frgn.naver?code={ticker}&page={page}"
+    need, before = max_pages * 20, ""
+    while len(inv_map) < need:
+        url = f"https://m.stock.naver.com/api/stock/{ticker}/trend?pageSize=60" + (f"&bizdate={before}" if before else "")
+        items = None
+        for _ in range(2):
             try:
-                res = requests.get(url, headers=HEADERS, timeout=6)
-                html = res.content.decode("euc-kr", "replace")
-                soup = BeautifulSoup(html, "html.parser")
-                for tr in soup.select("table.type2 tr"):
-                    tds = tr.find_all("td")
-                    if len(tds) >= 7:
-                        dt_txt = tds[0].text.strip().replace(".", "").replace("-", "")
-                        if len(dt_txt) == 8 and dt_txt.isdigit():
-                            o_q = to_float(tds[5].text)
-                            f_q = to_float(tds[6].text)
-                            inv_map[dt_txt] = (o_q, f_q)
+                items = requests.get(url, headers=HEADERS, timeout=6).json()
+                break
             except Exception:
-                pass
+                time.sleep(0.3)
+        if not isinstance(items, list) or not items:
+            break
+        size = len(inv_map)
+        for item in items:
+            inv_map[str(item.get("bizdate", ""))] = (
+                to_float(item.get("organPureBuyQuant", 0)), to_float(item.get("foreignerPureBuyQuant", 0)))
+        before = str(items[-1].get("bizdate", ""))
+        if len(inv_map) == size:
+            break
     return inv_map
 
 def get_kospi_market_investor(max_pages=28, dates=None):
@@ -485,8 +462,134 @@ def estimate_combo_win_rate(sig_dict, bet_stage, hist_df, pos_sig_cols):
 
     return round(max(0.0, min(100.0, est_wr)), 1), int(sample_n), method
 
+def build_newheart_context(chart_cache, sector_map, days):
+    """뉴하트 검색식을 네이버 일봉으로 재현하기 위한 날짜별 자료 (유니버스: 코스피·코스닥 시총 상위 각 200위)
+    - leads: 주도주 검색식 = 거래대금 상위 30 & 등락률 +1% 이상
+    - kki: 끼도주 종베 검색식 = 거래대금 상위 35 & 양봉 & 등락률 상위(+7%로 대신) & 120봉 최고 종가"""
+    leads, kki, sec_cnt = {}, {}, {}
+    by_day = {d: [] for d in days}
+    for code, df_c in chart_cache.items():
+        high120 = df_c["Close"].rolling(120, min_periods=60).max()
+        for d, o, c, fl, val, hc in zip(df_c["Date"], df_c["Open"], df_c["Close"], df_c["Fluc"], df_c["Val_Approx"], high120):
+            if d in by_day:
+                by_day[d].append((val, code, fl, c >= o, c >= hc))
+    for d, rows in by_day.items():
+        rows.sort(reverse=True)
+        leads[d] = [r[1] for r in rows[:TOP_N_VOL] if r[2] >= 1.0]
+        kki[d] = [r[1] for r in rows[:KKI_TOP_VOL] if r[3] and r[2] >= KKI_MIN_FLUC and r[4]]
+        cnt = {}
+        for code in leads[d]:
+            sec = sector_map.get(code, "기타")
+            if sec != "기타":
+                cnt[sec] = cnt.get(sec, 0) + 1
+        sec_cnt[d] = cnt
+    index_up = {}
+    for mk in ("KOSPI", "KOSDAQ"):
+        df_i = get_naver_chart_df(mk, count=260)
+        index_up[mk] = {} if df_i.empty else dict(zip(df_i["Date"], df_i["Close"] > df_i["Close"].rolling(20).mean()))
+    return {"days": list(days), "leads": leads, "kki": kki, "sec_cnt": sec_cnt, "index_up": index_up}
+
+def strong_days_2w(ctx, sector, d0):
+    """d0 직전 10거래일 중 주도주 검색식에 같은 섹터가 2종목 이상 뜬 날 수"""
+    if d0 not in ctx["days"]:
+        return 0
+    pos = ctx["days"].index(d0)
+    return sum(ctx["sec_cnt"][d].get(sector, 0) >= 2 for d in ctx["days"][max(0, pos - 10):pos])
+
+def newheart_bonus(ctx, chart_cache, sector_map, code, d0, bet_day):
+    """D0에 뜬 종목을 bet_day 종가에 살 때의 (가점, 표시 문구). 지수 20일선은 bet_day 기준."""
+    if ctx is None or bet_day < BONUS_START or code not in chart_cache or d0 not in ctx["sec_cnt"]:
+        return 0.0, ""
+    df_c = chart_cache[code]
+    df_u = df_c[df_c["Date"] <= d0]
+    if df_u.empty or str(df_u["Date"].iloc[-1]) != d0:
+        return 0.0, ""
+    cur = df_u.iloc[-1]
+    high_close = float(df_u["Close"].iloc[-120:].max())
+    is_high = len(df_u) >= 60 and cur["Close"] >= high_close
+    is_kki = is_high and cur["Fluc"] >= KKI_MIN_FLUC and cur["Close"] >= cur["Open"]
+    market = MARKET_OF.get(code, "KOSPI")
+    up = ctx["index_up"].get(market, {}).get(bet_day)
+
+    score, tags = 0.0, []
+    def add(key, label):
+        nonlocal score
+        score += BONUS[key]
+        tags.append(f"{label}+{BONUS[key]:g}")
+    if is_high:
+        add("신고가", "신고가")
+    elif cur["Close"] >= high_close * 0.95:
+        tags.append("신고가도전(0)")
+    if is_kki and up:
+        add("끼도주종베", "끼도주·지수20일선위")
+    elif is_kki:
+        tags.append("⚠️끼도주·지수20일선아래(0)")
+    sec = sector_map.get(code, "기타")
+    cnt = ctx["sec_cnt"][d0]
+    if sec != "기타":
+        days_2w = strong_days_2w(ctx, sec, d0)
+        if days_2w >= 3:
+            add("2주강세섹터", f"2주강세섹터({days_2w}일)")
+        if cnt.get(sec, 0) >= 2 and cnt[sec] == max(cnt.values()):
+            add("오늘뭉친섹터", f"뭉친섹터({cnt[sec]}종목)")
+    return score, ", ".join(tags)
+
+def get_market_flow():
+    """코스피 시장 전체 외국인·기관·프로그램 순매수(억원). 종목별 프로그램 매매는 네이버에 없음."""
+    try:
+        j = requests.get("https://m.stock.naver.com/api/index/KOSPI/integration", headers=HEADERS, timeout=8).json()
+        deal, prog = j.get("dealTrendInfo") or {}, j.get("programTrendInfo") or {}
+        return {"date": str(deal.get("bizdate", "")), "외국인": deal.get("foreignValue"), "기관": deal.get("institutionalValue"),
+                "프로그램": prog.get("indexTotalReal") if prog.get("bizdate") == deal.get("bizdate") else None}
+    except Exception:
+        return {}
+
+def build_newheart_section(ctx, universe, chart_cache, sector_map, day0):
+    """리포트용: 지수 20일선, 시장 수급, 주도주·끼도주 검색식 판독"""
+    sec = [f"\n### 🧭 뉴하트 검색식 판독 ({day0})"]
+    pos = []
+    for mk, nm in (("KOSPI", "코스피"), ("KOSDAQ", "코스닥")):
+        up = ctx["index_up"][mk].get(day0)
+        pos.append(f"{nm} 20일선 {'확인 불가' if up is None else ('위 ✅' if up else '아래 ⚠️')}")
+    sec.append(f"- **지수 위치:** {' / '.join(pos)} (20일선 위일 때만 끼도주 가점)")
+    flow = get_market_flow()
+    if flow.get("date") == day0:
+        sec.append("- **코스피 수급(억원):** " + " / ".join(f"{k} {flow[k]}" for k in ("외국인", "기관", "프로그램") if flow.get(k)))
+    ranked = sorted(ctx["sec_cnt"].get(day0, {}).items(), key=lambda x: -x[1])
+    txt = [f"**{nm}** {n}종목(직전 2주 {strong_days_2w(ctx, nm, day0)}일 강세)" for nm, n in ranked if n >= 2][:4]
+    sec.append(f"- **주도주 검색식에 뭉친 섹터:** {', '.join(txt) if txt else '2종목 이상 뭉친 섹터 없음'}")
+    names = []
+    for code in ctx["kki"].get(day0, []):
+        cur = chart_cache[code][chart_cache[code]["Date"] == day0].iloc[0]
+        names.append(f"**{universe.get(code, code)}**(+{cur['Fluc']:.1f}%, {sector_map.get(code, '기타')})")
+    sec.append(f"- **끼도주 종베 검색식(신고가):** {', '.join(names) if names else '없음'}")
+    return sec
+
+def rank_top3_pool(pool, limit=3):
+    """
+    [2026-12-23] 종합 TOP 3 정렬: 보정 점수(공식 승률 + 가점) -> 동점이면 D0 거래대금 순위 -> 시그널 수.
+    공식 승률(Est_Win_Rate) 값은 바꾸지 않는다. Official_Rank = 가점 없이 공식 승률로만 줄 세운 순위.
+    """
+    def unique_by_ticker(items):
+        seen, out = set(), []
+        for it in items:
+            if it["Ticker"] not in seen:
+                seen.add(it["Ticker"])
+                out.append(it)
+        return out
+
+    for it in pool:
+        it["Adj_Score"] = round(it["Est_Win_Rate"] + it.get("Bonus", 0.0), 1)
+    official = unique_by_ticker(sorted(pool, key=lambda x: (-x["Est_Win_Rate"], x["D0_Rank"], -x["Sig_Count"])))
+    off_rank = {it["Ticker"]: n for n, it in enumerate(official, 1)}
+    ranked = unique_by_ticker(sorted(pool, key=lambda x: (-x["Adj_Score"], x["D0_Rank"], -x["Sig_Count"])))
+    for it in ranked:
+        it["Official_Rank"] = off_rank[it["Ticker"]]
+    return ranked[:limit]
+
 def build_and_update_top3_db(
-    db_df, all_days, chart_cache, pos_sig_cols, today_b1, today_b2, today_b3, day_0_latest, sector_map
+    db_df, all_days, chart_cache, pos_sig_cols, today_b1, today_b2, today_b3, day_0_latest, sector_map,
+    ctx=None, alerts=None
 ):
     """
     [신설 핵심 엔진] D0(1차) + D1(2차) + D2(3차) 통합 종합 추천 TOP 3 영구 DB 구축 및 채점
@@ -580,8 +683,8 @@ def build_and_update_top3_db(
             continue
         next_dt = all_days[t_pos + 1]
 
-        # 미래 누수 방지: t_dt 이전(D3_Date < t_dt 또는 Base_Date < t_dt) 데이터만 사용
-        hist_past = db_df[db_df["Base_Date"] < t_dt]
+        # 미래 누수 방지: 1·2·3차 결과가 t_dt까지 모두 나온 행만 사용 (당일 추천 계산과 같은 기준)
+        hist_past = db_df[db_df["D3_Date"].astype(str) <= t_dt]
         if len(hist_past) < 30:
             continue
 
@@ -595,8 +698,8 @@ def build_and_update_top3_db(
             pool.append({
                 "Stage": "D0(1차)", "Ticker": str(r["Ticker"]).zfill(6), "Name": r["Name"],
                 "Sector": r.get("Sector", "기타"), "Sig_Count": int(r["Sig_Count"]),
-                "Est_Win_Rate": est_wr, "Sample_N": smp, "Est_Method": mtd,
-                "Base_Close": int(r["D0_Close"]), "Daily_Max_Ret": float(r["Bet1_Max_Ret"]),
+                "Est_Win_Rate": est_wr, "Sample_N": smp, "Est_Method": mtd, "D0_Date": str(r["Base_Date"]),
+                "D0_Rank": int(r["Rank"]), "Base_Close": int(r["D0_Close"]), "Daily_Max_Ret": float(r["Bet1_Max_Ret"]),
                 "Daily_Win_3Pct": int(r["Bet1_Win_3Pct"])
             })
         # D1 후보 (D1_Date == t_dt)
@@ -608,8 +711,8 @@ def build_and_update_top3_db(
             pool.append({
                 "Stage": "D1(2차)", "Ticker": str(r["Ticker"]).zfill(6), "Name": r["Name"],
                 "Sector": r.get("Sector", "기타"), "Sig_Count": int(r["Sig_Count"]),
-                "Est_Win_Rate": est_wr, "Sample_N": smp, "Est_Method": mtd,
-                "Base_Close": int(r["D1_Close"]), "Daily_Max_Ret": float(r["Bet2_Max_Ret"]),
+                "Est_Win_Rate": est_wr, "Sample_N": smp, "Est_Method": mtd, "D0_Date": str(r["Base_Date"]),
+                "D0_Rank": int(r["Rank"]), "Base_Close": int(r["D1_Close"]), "Daily_Max_Ret": float(r["Bet2_Max_Ret"]),
                 "Daily_Win_3Pct": int(r["Bet2_Win_3Pct"])
             })
         # D2 후보 (D2_Date == t_dt)
@@ -621,24 +724,19 @@ def build_and_update_top3_db(
             pool.append({
                 "Stage": "D2(3차)", "Ticker": str(r["Ticker"]).zfill(6), "Name": r["Name"],
                 "Sector": r.get("Sector", "기타"), "Sig_Count": int(r["Sig_Count"]),
-                "Est_Win_Rate": est_wr, "Sample_N": smp, "Est_Method": mtd,
-                "Base_Close": int(r["D2_Close"]), "Daily_Max_Ret": float(r["Bet3_Max_Ret"]),
+                "Est_Win_Rate": est_wr, "Sample_N": smp, "Est_Method": mtd, "D0_Date": str(r["Base_Date"]),
+                "D0_Rank": int(r["Rank"]), "Base_Close": int(r["D2_Close"]), "Daily_Max_Ret": float(r["Bet3_Max_Ret"]),
                 "Daily_Win_3Pct": int(r["Bet3_Win_3Pct"])
             })
 
         if not pool:
             continue
 
-        # 종합 예상 승률 내림차순 -> 시그널 수 내림차순 정렬 후 중복 종목 제거하여 TOP 3 확정
-        pool.sort(key=lambda x: (x["Est_Win_Rate"], x["Sig_Count"]), reverse=True)
-        seen_t = set()
-        rank_no = 0
-        for item in pool:
-            if item["Ticker"] in seen_t:
-                continue
-            seen_t.add(item["Ticker"])
-            rank_no += 1
+        for it in pool:
+            it["Bonus"], it["Bonus_Tags"] = newheart_bonus(ctx, chart_cache, sector_map, it["Ticker"], it["D0_Date"], t_dt)
 
+        # 보정 점수 -> (동점 시) D0 거래대금 순위 -> 시그널 수 순 정렬, 중복 종목 제거하여 TOP 3 확정
+        for rank_no, item in enumerate(rank_top3_pool(pool), 1):
             # 최근 3거래일 내 next_dt면 10시 전 분봉 정밀 조회 시도
             m10_high = get_morning_10am_high(item["Ticker"], next_dt) if next_dt in all_days[-3:] else None
             if m10_high is not None and m10_high > 0 and item["Base_Close"] > 0:
@@ -674,13 +772,15 @@ def build_and_update_top3_db(
                 "Eval_Mode": eval_mode,
                 "Status": "완료",
                 "Top3_Logic_V1": 1,
+                "Adj_Score": item["Adj_Score"],
+                "Bonus_Tags": item["Bonus_Tags"],
             })
-            if rank_no >= 3:
-                break
 
     # 3. 금일(day_0_latest) 신규 종합 추천 TOP 3 선정 및 '대기' 등록
     today_pool = []
-    for stage_lbl, stage_key, df_cand in [("D0(1차)", "D0", today_b1), ("D1(2차)", "D1", today_b2), ("D2(3차)", "D2", today_b3)]:
+    for stage_lbl, stage_key, df_cand, d0_date in [
+        ("D0(1차)", "D0", today_b1, all_days[-1]), ("D1(2차)", "D1", today_b2, all_days[-2]), ("D2(3차)", "D2", today_b3, all_days[-3])
+    ]:
         if df_cand is None or df_cand.empty:
             continue
         for _, r in df_cand.head(5).iterrows():
@@ -692,23 +792,16 @@ def build_and_update_top3_db(
                 sub_t = chart_cache[code][chart_cache[code]["Date"] == day_0_latest]
                 if not sub_t.empty:
                     base_c = int(float(sub_t.iloc[0]["Close"]))
+            bonus, bonus_tags = newheart_bonus(ctx, chart_cache, sector_map, code, d0_date, day_0_latest)
             today_pool.append({
                 "Stage": stage_lbl, "Ticker": code, "Name": r["Name"],
                 "Sector": sector_map.get(code, "기타"), "Sig_Count": int(r["Sig_Count"]),
                 "Est_Win_Rate": est_wr, "Sample_N": smp, "Est_Method": mtd,
-                "Base_Close": base_c, "Traits": r.get("Traits", "")
+                "D0_Rank": int(r["Rank"]), "Base_Close": base_c, "Traits": r.get("Traits", ""),
+                "Bonus": bonus, "Bonus_Tags": bonus_tags, "Alert": (alerts or {}).get(code, "")
             })
 
-    today_pool.sort(key=lambda x: (x["Est_Win_Rate"], x["Sig_Count"]), reverse=True)
-    today_top3_list = []
-    seen_today = set()
-    for item in today_pool:
-        if item["Ticker"] in seen_today:
-            continue
-        seen_today.add(item["Ticker"])
-        today_top3_list.append(item)
-        if len(today_top3_list) >= 3:
-            break
+    today_top3_list = rank_top3_pool(today_pool)
 
     # 기존 day_0_latest 대기 행이 있으면 최신화
     if not top3_df.empty:
@@ -738,6 +831,8 @@ def build_and_update_top3_db(
             "Eval_Mode": "대기",
             "Status": "대기",
             "Top3_Logic_V1": 1,
+            "Adj_Score": item["Adj_Score"],
+            "Bonus_Tags": item["Bonus_Tags"],
         })
 
     if new_top3_rows:
@@ -820,15 +915,21 @@ def build_top3_report_section(top3_df, today_top3_list, day_0_latest):
     if today_top3_list:
         sec.extend([
             f"\n### 🎯 금일({day_0_latest}) D0·D1·D2 통합 종합 추천 TOP 3 (익일 10시 전 +3% 자동 채점 대기)",
-            "| 순위 | 구분 | 종목명 (티커) | 소속 섹터 | **종합 예상 승률** | 보유옵션 | 핵심 시그널 상세 |",
-            "| :---: | :---: | :--- | :---: | :---: | :---: | :--- |"
+            "| 순위 | 구분 | 종목명 (티커) | 소속 섹터 | D0 대금순위 | **기존 공식 승률 / 보정 점수** | 공식 순위 | 뉴하트 검색식 가점 | 보유옵션 | 핵심 시그널 상세 |",
+            "| :---: | :---: | :--- | :---: | :---: | :---: | :---: | :--- | :---: | :--- |"
         ])
         for idx, item in enumerate(today_top3_list, 1):
+            alert_txt = f" 🚨{item['Alert']}" if item["Alert"] else ""
             sec.append(
-                f"| ⭐ **TOP {idx}** | {item['Stage']} | **{item['Name']}** ({item['Ticker']}) | "
-                f"{item['Sector']} | 🔥 **{item['Est_Win_Rate']}%** ({item['Est_Method']}) | "
-                f"{item['Sig_Count']}개 | {item['Traits']} |"
+                f"| ⭐ **TOP {idx}** | {item['Stage']} | **{item['Name']}** ({item['Ticker']}){alert_txt} | "
+                f"{item['Sector']} | {item['D0_Rank']}위 | "
+                f"🔥 **{item['Est_Win_Rate']}%** ({item['Est_Method']}) / **{item['Adj_Score']}점** | {item['Official_Rank']}위 | "
+                f"{item['Bonus_Tags'] or '없음'} | {item['Sig_Count']}개 | {item['Traits']} |"
             )
+        sec.append(
+            "\n- **정렬 기준:** 보정 점수(공식 승률 + 검색식 가점) → 동점이면 D0 거래대금 순위 → 보유옵션 수. "
+            "보정 점수는 순서를 정하는 점수이고 승률이 아닙니다. 가점은 2026-12-23 추천부터 적용됩니다."
+        )
 
     return sec
 
@@ -1114,7 +1215,7 @@ def main():
 
     if os.path.exists(DB_FILE):
         try:
-            db_df = pd.read_csv(DB_FILE, dtype={"Ticker": str, "Base_Date": str})
+            db_df = pd.read_csv(DB_FILE, dtype={"Ticker": str, "Base_Date": str, "D1_Date": str, "D2_Date": str, "D3_Date": str})
             has_april = any(str(d).startswith("202604") for d in db_df["Base_Date"].dropna().unique())
             if (
                 "Bet3_Win_3Pct" not in db_df.columns
@@ -1200,7 +1301,8 @@ def main():
         time.sleep(0.01)
 
     popular_now = get_popular_top10()
-    alert_watch_now = get_market_alert_watch_codes()
+    recent_codes = {c for d in (day_0_latest, day_m1_latest, day_m2_latest) for _, c in top30_by_day.get(d, [])}
+    alert_watch_now = get_market_alert_watch_codes(sorted(recent_codes))
 
     new_records = []
     if eval_days:
@@ -1377,9 +1479,11 @@ def main():
     df_b2 = build_candidate_table(day_m1_latest, day_m2_latest, d_m3_latest, apply_d1_limit_weight=False)
     df_b3 = build_candidate_table(day_m2_latest, d_m3_latest, d_m4_latest, apply_d1_limit_weight=False)
 
+    ctx = build_newheart_context(chart_cache, sector_map, all_days)
     print("Step 3-2: D0·D1·D2 통합 종합 추천 TOP 3 영구 DB 구축 및 10시 전 분봉 정밀 채점 중...")
     top3_df, today_top3_list = build_and_update_top3_db(
-        db_df, all_days, chart_cache, pos_signal_cols, df_b1, df_b2, df_b3, day_0_latest, sector_map
+        db_df, all_days, chart_cache, pos_signal_cols, df_b1, df_b2, df_b3, day_0_latest, sector_map,
+        ctx=ctx, alerts=alert_watch_now
     )
 
     total_cnt = len(db_df)
@@ -1456,6 +1560,7 @@ def main():
 
     # [신설] 0-4. 종합 추천 TOP 3 (D0+D1+D2 통합) 실제 승률 섹션 삽입
     lines.extend(build_top3_report_section(top3_df, today_top3_list, day_0_latest))
+    lines.extend(build_newheart_section(ctx, universe, chart_cache, sector_map, day_0_latest))
 
     top5_3m = top5_df[top5_df["Base_Date"].isin(dates_3m)]
     top5_1m = top5_df[top5_df["Base_Date"].isin(dates_1m)]
