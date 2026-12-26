@@ -28,6 +28,24 @@ KKI_TOP_VOL = 35     # 끼도주 검색식 거래대금 순위
 KKI_MIN_FLUC = 7.0   # 끼도주 '등락률 상위 100' 대용 (과거 날짜의 전체 시장 순위는 네이버에 없음)
 MARKET_OF = {}       # 종목코드 -> KOSPI/KOSDAQ
 
+# [2026-12-26] 표시용 보정 승률: 과거 기록이 적은 승률을 전체 평균 쪽으로 당기고(평균 성적 20건을 섞음) 75%를 넘지 않게 한다.
+# 공식 승률, 순위, history_db.csv에는 쓰지 않는다. Apps Script의 FS_SHRINK, FS_CAP과 같은 값으로 유지할 것.
+SHRINK_N = 20
+RATE_CAP = 75.0
+CLOSE_HM = 1540      # 이 시각 전에는 오늘 일봉이 덜 끝난 것으로 본다
+TOP3_LOCK_COLS = ["Locked_At", "D0_Rank", "Official_Rank", "Shrunk_Rate", "Traits", "Alert"]
+
+
+def is_day_unfinished(day):
+    """day가 오늘이고 아직 장 마감 자료가 확정되기 전이면 True (장중 고가로 채점이 굳는 것 방지)"""
+    return str(day) == now.strftime("%Y%m%d") and now.hour * 100 + now.minute < CLOSE_HM
+
+
+def shrunk_rate(official, raw, n, base):
+    """공식 승률 + 표본 보정, 상한 75%. raw = 가감점 전 추정 승률, base = 같은 차수의 전체 평균 승률"""
+    fix = round((base - raw) * SHRINK_N / (n + SHRINK_N), 1)
+    return round(max(0.0, min(RATE_CAP, official + fix)), 1)
+
 HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
 }
@@ -399,23 +417,28 @@ def evaluate_signals(
 
     return c0, fluc0, sig_dict, sig_count, (", ".join(traits) if traits else "양봉 주도주")
 
-def estimate_combo_win_rate(sig_dict, bet_stage, hist_df, pos_sig_cols):
+def estimate_combo_win_rate(sig_dict, bet_stage, hist_df, pos_sig_cols, detail=None):
     """
     [신설] 특정 종목(bet_stage: 'D0'|'D1'|'D2')이 보유한 시그널 조합의
     과거 누적(hist_df) 기준 종합 예상 승률(%) 산출 (미래 데이터 누수 방지).
     - 1순위: 보유한 핵심 시그널 중 상위 3개 교집합(표본 >= 5건)의 실제 승률
     - 2순위: 보유 시그널 개별 승률 가중 평균 (표본 부족 시)
     - R1_과열경고임박 == 1이면 -8.0%p 페널티 적용
+    - detail(dict)을 주면 가감점 전 추정값(raw)과 전체 평균(base)을 담아 준다 (표시용 보정 승률 계산에만 사용)
     """
     win_col = {"D0": "Bet1_Win_3Pct", "D1": "Bet2_Win_3Pct", "D2": "Bet3_Win_3Pct"}[bet_stage]
     if hist_df.empty or win_col not in hist_df.columns:
         base_wr = 50.0
+        if detail is not None:
+            detail.update(raw=base_wr, base=base_wr)
         penalty = -8.0 if sig_dict.get("R1_과열경고임박", 0) == 1 else 0.0
         return round(max(0.0, min(100.0, base_wr + penalty)), 1), 0, "기본값"
 
     active_cols = [c for c in pos_sig_cols if sig_dict.get(c, 0) == 1 and c in hist_df.columns]
     if not active_cols:
         base_wr = round(float(hist_df[win_col].mean()) * 100, 1)
+        if detail is not None:
+            detail.update(raw=base_wr, base=base_wr)
         penalty = -8.0 if sig_dict.get("R1_과열경고임박", 0) == 1 else 0.0
         return round(max(0.0, min(100.0, base_wr + penalty)), 1), len(hist_df), "모수평균"
 
@@ -453,6 +476,9 @@ def estimate_combo_win_rate(sig_dict, bet_stage, hist_df, pos_sig_cols):
         else:
             est_wr = float(hist_df[win_col].mean()) * 100
             sample_n = len(hist_df)
+
+    if detail is not None:
+        detail.update(raw=est_wr, base=float(hist_df[win_col].mean()) * 100)
 
     # D0 상한가 보너스 / R1 과열경고 페널티
     if bet_stage == "D0" and sig_dict.get("S14_상한가마감", 0) == 1:
@@ -587,6 +613,20 @@ def rank_top3_pool(pool, limit=3):
         it["Official_Rank"] = off_rank[it["Ticker"]]
     return ranked[:limit]
 
+def load_locked_top3(top3_df, day):
+    """이미 고정된 그날의 TOP 3를 리포트에 쓰는 모양으로 되살린다. 고정된 기록이 없으면 빈 목록."""
+    if top3_df.empty or any(c not in top3_df.columns for c in TOP3_LOCK_COLS):
+        return []
+    sub = top3_df[(top3_df["Trade_Date"].astype(str) == str(day)) & top3_df["Locked_At"].fillna("").astype(str).ne("")]
+    items = []
+    for _, r in sub.sort_values("Top3_Rank").iterrows():
+        it = {k: ("" if pd.isna(v) else v) for k, v in r.to_dict().items()}
+        it["Ticker"] = str(it["Ticker"]).zfill(6)
+        for c in ("D0_Rank", "Official_Rank", "Sig_Count", "Sample_N"):
+            it[c] = int(float(it[c]))
+        items.append(it)
+    return items
+
 def build_and_update_top3_db(
     db_df, all_days, chart_cache, pos_sig_cols, today_b1, today_b2, today_b3, day_0_latest, sector_map,
     ctx=None, alerts=None
@@ -620,8 +660,8 @@ def build_and_update_top3_db(
             if t_pos + 1 >= len(all_days):
                 continue
             next_dt = all_days[t_pos + 1]
-            if next_dt == now.strftime("%Y%m%d") and (now.hour * 100 + now.minute) < 1001:
-                continue  # 오늘 10시 전이면 아직 채점하지 않고 '대기' 유지
+            if is_day_unfinished(next_dt):
+                continue  # 오늘 장이 덜 끝났으면 채점하지 않고 '대기' 유지 (장중 고가로 굳는 것 방지)
             df_c = chart_cache[code]
             sub_cur = df_c[df_c["Date"] == t_dt]
             sub_nxt = df_c[df_c["Date"] == next_dt]
@@ -682,6 +722,8 @@ def build_and_update_top3_db(
         if t_pos + 1 >= len(all_days):
             continue
         next_dt = all_days[t_pos + 1]
+        if is_day_unfinished(next_dt):
+            continue
 
         # 미래 누수 방지: 1·2·3차 결과가 t_dt까지 모두 나온 행만 사용 (당일 추천 계산과 같은 기준)
         hist_past = db_df[db_df["D3_Date"].astype(str) <= t_dt]
@@ -785,7 +827,8 @@ def build_and_update_top3_db(
             continue
         for _, r in df_cand.head(5).iterrows():
             s_dict = r.get("Sig_Dict", {})
-            est_wr, smp, mtd = estimate_combo_win_rate(s_dict, stage_key, db_df, pos_sig_cols)
+            det = {}
+            est_wr, smp, mtd = estimate_combo_win_rate(s_dict, stage_key, db_df, pos_sig_cols, det)
             code = str(r["Ticker"]).zfill(6)
             base_c = 0
             if code in chart_cache:
@@ -797,17 +840,25 @@ def build_and_update_top3_db(
                 "Stage": stage_lbl, "Ticker": code, "Name": r["Name"],
                 "Sector": sector_map.get(code, "기타"), "Sig_Count": int(r["Sig_Count"]),
                 "Est_Win_Rate": est_wr, "Sample_N": smp, "Est_Method": mtd,
+                "Shrunk_Rate": shrunk_rate(est_wr, det["raw"], smp, det["base"]),
                 "D0_Rank": int(r["Rank"]), "Base_Close": base_c, "Traits": r.get("Traits", ""),
                 "Bonus": bonus, "Bonus_Tags": bonus_tags, "Alert": (alerts or {}).get(code, "")
             })
 
     today_top3_list = rank_top3_pool(today_pool)
 
-    # 기존 day_0_latest 대기 행이 있으면 최신화
-    if not top3_df.empty:
+    # [2026-12-26] 장 마감 뒤 처음 계산한 TOP 3를 그날 추천으로 고정한다.
+    # 저녁에 외인·기관 값이 들어온 뒤 다시 돌아도 5시 보고에 나간 추천과 채점 대상이 바뀌지 않는다.
+    locked_list = load_locked_top3(top3_df, day_0_latest)
+    if locked_list:
+        print(f"  - {day_0_latest} TOP 3는 {locked_list[0]['Locked_At']}에 고정됨: 다시 뽑지 않음")
+        today_top3_list = locked_list
+    elif not top3_df.empty:
+        # 고정 전(장중 계산분)이면 최신 계산으로 바꾼다
         top3_df = top3_df[top3_df["Trade_Date"] != day_0_latest].copy()
+    locked_at = "" if is_day_unfinished(day_0_latest) else now.strftime("%Y-%m-%d %H:%M")
 
-    for rank_no, item in enumerate(today_top3_list, 1):
+    for rank_no, item in enumerate([] if locked_list else today_top3_list, 1):
         new_top3_rows.append({
             "Trade_Date": day_0_latest,
             "YearMonth": f"{day_0_latest[:4]}-{day_0_latest[4:6]}",
@@ -833,6 +884,12 @@ def build_and_update_top3_db(
             "Top3_Logic_V1": 1,
             "Adj_Score": item["Adj_Score"],
             "Bonus_Tags": item["Bonus_Tags"],
+            "Locked_At": locked_at,
+            "D0_Rank": item["D0_Rank"],
+            "Official_Rank": item["Official_Rank"],
+            "Shrunk_Rate": item["Shrunk_Rate"],
+            "Traits": item["Traits"],
+            "Alert": item["Alert"],
         })
 
     if new_top3_rows:
@@ -915,20 +972,22 @@ def build_top3_report_section(top3_df, today_top3_list, day_0_latest):
     if today_top3_list:
         sec.extend([
             f"\n### 🎯 금일({day_0_latest}) D0·D1·D2 통합 종합 추천 TOP 3 (익일 10시 전 +3% 자동 채점 대기)",
-            "| 순위 | 구분 | 종목명 (티커) | 소속 섹터 | D0 대금순위 | **기존 공식 승률 / 보정 점수** | 공식 순위 | 뉴하트 검색식 가점 | 보유옵션 | 핵심 시그널 상세 |",
-            "| :---: | :---: | :--- | :---: | :---: | :---: | :---: | :--- | :---: | :--- |"
+            "| 순위 | 구분 | 종목명 (티커) | 소속 섹터 | D0 대금순위 | **기존 공식 승률 / 보정 점수** | 표본보정 승률 | 공식 순위 | 뉴하트 검색식 가점 | 보유옵션 | 핵심 시그널 상세 |",
+            "| :---: | :---: | :--- | :---: | :---: | :---: | :---: | :---: | :--- | :---: | :--- |"
         ])
         for idx, item in enumerate(today_top3_list, 1):
             alert_txt = f" 🚨{item['Alert']}" if item["Alert"] else ""
             sec.append(
                 f"| ⭐ **TOP {idx}** | {item['Stage']} | **{item['Name']}** ({item['Ticker']}){alert_txt} | "
                 f"{item['Sector']} | {item['D0_Rank']}위 | "
-                f"🔥 **{item['Est_Win_Rate']}%** ({item['Est_Method']}) / **{item['Adj_Score']}점** | {item['Official_Rank']}위 | "
+                f"🔥 **{item['Est_Win_Rate']}%** ({item['Est_Method']}) / **{item['Adj_Score']}점** | "
+                f"{item['Shrunk_Rate']}% (기록 {item['Sample_N']}건) | {item['Official_Rank']}위 | "
                 f"{item['Bonus_Tags'] or '없음'} | {item['Sig_Count']}개 | {item['Traits']} |"
             )
         sec.append(
             "\n- **정렬 기준:** 보정 점수(공식 승률 + 검색식 가점) → 동점이면 D0 거래대금 순위 → 보유옵션 수. "
-            "보정 점수는 순서를 정하는 점수이고 승률이 아닙니다. 가점은 2026-12-23 추천부터 적용됩니다."
+            "보정 점수는 순서를 정하는 점수이고 승률이 아닙니다. 가점은 2026-12-23 추천부터 적용됩니다. "
+            "표본보정 승률은 과거 기록이 적은 승률을 전체 평균 쪽으로 당긴 참고값(상한 75%)이고 순서에는 쓰지 않습니다."
         )
 
     return sec
@@ -1245,7 +1304,9 @@ def main():
 
     sector_map = get_ticker_sector_map(set(chart_cache.keys()))
 
-    possible_eval_days = [d for d in all_days[:-3] if d >= "20260401"]
+    # D3가 오늘이고 장이 덜 끝났으면 다음 실행으로 미룬다 (3차 최고수익률이 장중 고가로 굳는 문제 수정, 2026-12-26)
+    done_days = all_days[:-4] if is_day_unfinished(all_days[-1]) else all_days[:-3]
+    possible_eval_days = [d for d in done_days if d >= "20260401"]
     eval_days = [d for d in possible_eval_days if d not in existing_dates]
 
     day_0_latest = all_days[-1]
